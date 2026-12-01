@@ -64,6 +64,10 @@ class Response:
     def codes(self):
         return {row.get("error_code") or row.get("errorCode") for row in self.errors if isinstance(row, dict)}
 
+    @property
+    def throttled(self):
+        return self.status == 429 or "UDAPI10005" in self.codes
+
 
 class BrokerHTTPError(PendingExecution):
     def __init__(self, path, response):
@@ -212,6 +216,12 @@ class AccountLock:
 
 TERMINAL = {"complete", "completed", "cancelled", "canceled", "rejected"}
 PREFIX = "W51"
+INDEX_SETTLE_SECONDS = 1.5
+MANDATORY_EXITS = frozenset({
+    "FORCE_EXIT_CLOCK", "FORCE_EXIT", "ACCOUNT_RISK_EXIT", "DAILY_LOSS", "CAPITAL_FLOOR",
+    "DAILY_PROFIT_FLOOR", "PROFIT_FLOOR", "MAX_HOLD_EXIT", "EARLY_STALL_EXIT", "STALL_EXIT",
+    "STOP", "STOP_LOSS", "BREAKEVEN_STOP", "TRAIL_STOP",
+})
 
 
 class LiveUpstoxBroker:
@@ -244,6 +254,10 @@ class LiveUpstoxBroker:
         self.completed = {}
         self.offset_sales = {}
 
+    @property
+    def unresolved_buy_intent(self):
+        return self.path.exists() and json.loads(self.path.read_text())["side"] == "BUY"
+
     def alert(self, reason, exposure=None):
         event = dict(
             time=datetime.now(IST).isoformat(),
@@ -266,28 +280,30 @@ class LiveUpstoxBroker:
             if not isinstance(result, Response):
                 # An injected transport may implement the decoded data interface.
                 result = Response(200, {}, {"status": "success", "data": result})
+            if 200 <= result.status < 300 and result.envelope.get("status") != "error" and result.throttled:
+                self.limiter.throttled(result.headers.get("retry-after"))
             if 200 <= result.status < 300 and result.envelope.get("status") == "partial_success":
-                if "UDAPI10005" in result.codes:
-                    self.limiter.throttled(result.headers.get("retry-after"))
                 if "UDAPI1154" in result.codes:
                     self.ready = False
                     self.entry_halt = "UDAPI1154 static IP rejected a child order"
                     self.alert(self.entry_halt)
             if result.status >= 400 or result.envelope.get("status") == "error":
                 raise BrokerHTTPError(path, result)
-            if mutation and self.limiter.backoff and "UDAPI10005" not in result.codes:
+            if mutation and self.limiter.backoff and not result.throttled:
                 self.limiter.backoff = 0
                 self.limiter.save()
             return result
         except BrokerHTTPError as exc:
             res = exc.response
-            if res.status == 429 or "UDAPI10005" in res.codes:
+            if res.throttled:
                 self.limiter.throttled(res.headers.get("retry-after"))
             if "UDAPI1154" in res.codes:
                 self.ready = False
                 self.entry_halt = str(exc)
                 self.alert(exc)
             raise
+        except OSError as exc:
+            raise PendingExecution("Unconfirmed response on " + path) from exc
 
     def _get(self, path, params=None):
         response = self._request("GET", path, params)
@@ -538,7 +554,11 @@ class LiveUpstoxBroker:
             net = sum(q for key, q in self.completed.values() if key == intent["key"])
             for live in active:
                 if live["id"] in self.completed:
-                    continue
+                    if not any(p.get("nonacceptance_polls") or p.get("throttle_rejection") for p in live["parts"]):
+                        continue
+                    # This journal still exists. Include a late order even if the wallet already
+                    # saved a zero fill before a crash interrupted acknowledgement.
+                    net -= self.completed[live["id"]][1]
                 direction = 1 if live["side"] == "BUY" else -1
                 for part in live["parts"]:
                     by_id = {
@@ -558,7 +578,15 @@ class LiveUpstoxBroker:
                     ):
                         raise ReconciliationError(f"Startup child identity mismatch: {self.exposure}")
                     net += direction * sum(int(row["filled_quantity"]) for row in by_id.values())
-            if net != intraday.get(intent["key"], 0):
+            # A position can be indexed before its order. Admit only bounded, unbooked exposure
+            # into recovery. The buy journal continues to inhibit entries until tagged fills agree.
+            unindexed = sum(
+                p["size"] - p.get("filled", 0) for p in intent["parts"]
+                if p.get("unknown_residual") or p.get("nonacceptance_polls") or p.get("throttle_rejection")
+                or (not p["ids"] and p["status"] == "dispatching")
+            )
+            ahead = intraday.get(intent["key"], 0) - net
+            if ahead and not (intent["side"] == "BUY" and 0 < ahead <= unindexed):
                 raise ReconciliationError(
                     f"Open quantity lacks matching order and intent evidence: {self.exposure}"
                 )
@@ -674,10 +702,13 @@ class LiveUpstoxBroker:
             or cancellation_pending
         )
         self.last_sync = time.monotonic()
+        return orders
 
     def quote(self, key, protect_spread=True):
         rows = self._get("/v2/market-quote/quotes", {"instrument_key": key})
-        q = next((v for v in rows.values() if v["instrument_token"] == key), None)
+        if not isinstance(rows, dict):
+            raise Blocked("Incomplete broker quote response")
+        q = next((v for v in rows.values() if isinstance(v, dict) and v.get("instrument_token") == key), None)
         if not q:
             raise Blocked("Missing executable broker quote")
         try:
@@ -692,7 +723,7 @@ class LiveUpstoxBroker:
                 raise Blocked("Broker spread protection")
             self.last_quote_time = stamp(q["timestamp"])
             return bid, ask, int(buy["quantity"]), int(sell["quantity"])
-        except (IndexError, KeyError, TypeError, ValueError) as exc:
+        except (IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
             raise Blocked("Incomplete broker depth") from exc
 
     def freeze_cap(self, option):
@@ -784,6 +815,34 @@ class LiveUpstoxBroker:
         ):
             raise RejectedOrder("Local entry latch withheld the buy")
 
+    def _order_terms(self, side, option, planned, context, protected_retry):
+        """Return the locally executable child, or use protection for a mandatory sell."""
+        mandatory = side == "SELL" and context.get("reason") in MANDATORY_EXITS
+        bid = None
+        if not protected_retry:
+            try:
+                bid, ask, bid_qty, ask_qty = self.quote(option["key"], protect_spread=False)
+            except ReconciliationError:
+                raise
+            except Blocked:
+                if not mandatory:
+                    raise
+            else:
+                visible = ask_qty if side == "BUY" else bid_qty
+                lot = int(option["lot"])
+                size = min(planned, (visible // lot) * lot)
+                if size >= lot and (ask - bid) / ask <= min(0.02, self.config["max_spread_fraction"]):
+                    try:
+                        price = self.limit_price(
+                            side, bid, ask, option.get("tick_size"), context.get("buy_ceiling")
+                        )
+                        return size, price, bid, False
+                    except (Blocked, TypeError, ValueError):
+                        pass
+        if mandatory:
+            return planned, 0, bid, True
+        return None
+
     def execute(self, side, option, qty, position, context):
         parent = None
         if self.exit_path.exists():
@@ -796,6 +855,8 @@ class LiveUpstoxBroker:
                 or parent["key"] != option["key"]
                 or context.get("offsets_buy") != parent["id"]
             ):
+                if parent["side"] == "BUY":
+                    raise PendingExecution("unresolved_buy_intent: recover the journal before another buy")
                 raise PendingExecution("Recover outstanding live intent first")
         key = option["key"]
         if (
@@ -810,7 +871,7 @@ class LiveUpstoxBroker:
             raise Blocked("Invalid live side or strategy-owned quantity")
         if side == "BUY":
             self.guard_buy(context)
-        self.reconcile(position, key, funds=(side == "BUY"), pending_buy=parent)
+        prior_orders = self.reconcile(position, key, funds=(side == "BUY"), pending_buy=parent)
         sizes = self.slice_sizes(option, qty)
         estimates = self.reserve_buy(option, sizes, context) if side == "BUY" else {}
         op = uuid.uuid4().hex[:22]
@@ -822,6 +883,7 @@ class LiveUpstoxBroker:
             before=(position or {}).get("quantity", 0),
             context=context,
             native=False,
+            prior_order_ids=[o["order_id"] for o in prior_orders if o["instrument_token"] == key],
             parts=[],
         )
         if parent:
@@ -831,36 +893,34 @@ class LiveUpstoxBroker:
             intent["wallet_before"] = json.loads(wallet.read_text())
         if estimates:
             context["sell_fee_reserve"] = max(x["SELL"] for x in estimates.values())
+        self.flat_verified = False
         durable(self.journal(intent), intent)
+        protected_retry = side == "SELL" and context.get("reason") in MANDATORY_EXITS and (
+            (position or {}).get("retry_exit_at_market") or context.get("unavailable_exit_quote")
+        )
+
+        def guard_dispatch():
+            if side == "BUY":
+                self.guard_buy(context)
+            elif datetime.now(IST) >= stamp(context["time"]).replace(
+                hour=15, minute=30, second=0, microsecond=0
+            ):
+                raise RejectedOrder("Intraday sell withheld after the session close")
+
         for index, planned in enumerate(sizes):
             try:
-                bid, ask, bq, aq = self.quote(key, protect_spread=False)
+                terms = self._order_terms(side, option, planned, context, protected_retry)
             except Blocked:
-                # No dispatch for this slice. Already accepted fills must reach the wallet now.
                 if intent["parts"]:
                     break
                 raise
-            wide = (ask - bid) / ask > min(0.02, self.config["max_spread_fraction"])
-            emergency = side == "SELL" and context.get("reason") in {
-                "ACCOUNT_RISK_EXIT",
-                "DAILY_PROFIT_FLOOR",
-                "FORCE_EXIT_CLOCK",
-            }
-            if wide and not emergency:
+            if not terms:
                 break
-            market = wide and emergency
-            visible = aq if side == "BUY" else bq
-            size = planned if market else min(planned, (visible // option["lot"]) * option["lot"])
-            if size <= 0:
-                break
-            try:
-                price = (
-                    0
-                    if market
-                    else self.limit_price(side, bid, ask, option["tick_size"], context.get("buy_ceiling"))
-                )
-            except Blocked:
-                break
+            size, price, bid, market = terms
+            if market:
+                remaining = intent["before"] - sum(p.get("filled", 0) for p in intent["parts"])
+                if size > remaining or self.positions().get(key, 0) != remaining:
+                    raise PendingExecution("Awaiting confirmed net residual before protected sale")
             part = dict(
                 tag=PREFIX + op + str(index),
                 size=size,
@@ -901,7 +961,7 @@ class LiveUpstoxBroker:
                     "POST",
                     "/v3/order/place",
                     body=body,
-                    before_send=(lambda: self.guard_buy(context)) if side == "BUY" else None,
+                    before_send=guard_dispatch,
                 )
                 self.record_ack(part, response)
             except (RateLimited, RejectedOrder) as exc:
@@ -909,10 +969,7 @@ class LiveUpstoxBroker:
             except BrokerHTTPError as exc:
                 res = exc.response
                 self.record_ack(part, res)
-                # A gateway failure or a throttle requires a book/tag lookup even if its body says error.
-                if res.status == 429 and res.envelope.get("status") == "error" and "UDAPI10005" in res.codes:
-                    part["throttle_rejection"] = True
-                elif (
+                if not res.throttled and (
                     not part["ids"]
                     and res.status in (400, 401, 403, 422)
                     and res.envelope.get("status") == "error"
@@ -928,14 +985,18 @@ class LiveUpstoxBroker:
                 break
             durable(self.journal(intent), intent)
             self._verify_part(intent, part)
+            if part["status"] == "dispatching" and not any(p.get("filled") for p in intent["parts"]):
+                if side == "BUY" and not position and "retry_not_before" in part:
+                    self._settle_short_throttle(intent, part)
+                if part["status"] == "dispatching":
+                    raise PendingExecution(f"Unconfirmed {side} awaiting order book and position evidence")
             if part["status"] == "accepted" and not any(p.get("filled") for p in intent["parts"]):
                 raise PendingExecution("Awaiting terminal status after cancel or dispatch")
             if part.get("filled") != planned or part["status"] != "verified":
                 break
         return self.resolve(self.journal(intent))
 
-    @staticmethod
-    def record_ack(part, response):
+    def record_ack(self, part, response):
         data = response.envelope.get("data")
         if isinstance(data, list):
             ids = [r.get("order_id") for r in data if isinstance(r, dict)]
@@ -957,7 +1018,10 @@ class LiveUpstoxBroker:
             status="accepted" if ids else "dispatching",
         )
         if response.status == 207 or response.envelope.get("status") == "partial_success":
-            part["rejected"] = response.errors
+            part["rejected"] = [
+                error for error in response.errors if response.status != 429
+                and (error.get("error_code") or error.get("errorCode")) != "UDAPI10005"
+            ]
             summary = response.envelope.get("summary") or {}
             part["summary"] = summary
             if (
@@ -968,19 +1032,143 @@ class LiveUpstoxBroker:
                 and summary.get("error", 0) + summary.get("payload_error", 0) == len(part["rejected"])
             ):
                 part["status"] = "rejected"
+        if response.throttled:
+            part["retry_not_before"] = self.limiter.until
+            if not ids:
+                part["status"] = "dispatching"
+
+    def _settle_short_throttle(self, intent, part):
+        # A flat entry may finish a short cooldown within one normal cycle. Longer waits and
+        # partially filled entries immediately yield to the risk loop with the journal intact.
+        wait = max(0.0, part["retry_not_before"] - self.limiter.clock())
+        span = wait + INDEX_SETTLE_SECONDS
+        cutoff = min(self.config["force_exit_clock"], intent["context"]["entry_end_clock"])
+        if (
+            span > self.config["poll_seconds"]
+            or not self.entry_allowed()
+            or (datetime.now(IST) + timedelta(seconds=span)).strftime("%H:%M") >= cutoff
+        ):
+            return
+        if wait:
+            time.sleep(wait)
+            self._verify_part(intent, part)
+        if part.get("empty_poll_at") is not None and not part["ids"] and self.entry_allowed():
+            time.sleep(INDEX_SETTLE_SECONDS)
+            self._verify_part(intent, part)
+
+    def _reset_empty_poll(self, intent, part):
+        if part.pop("empty_poll_at", None) is None:
+            return
+        if part.pop("nonacceptance_polls", None):
+            part.pop("confirmed_net", None)
+            part.pop("residual_absent", None)
+            part["rejected"] = [r for r in part["rejected"] if not r.get("confirmed_by_polls")]
+            part.update(
+                status="accepted" if part["ids"] else "dispatching", unknown_residual=bool(part["ids"])
+            )
+        durable(self.journal(intent), intent)
+
+    def _recover_tag(self, intent, part):
+        # Poll both complete broker views. A new same-contract order without our tag is a
+        # conflict, never ownership evidence. A daily book cannot disprove yesterday's order.
+        poll_started = self.limiter.clock()
+        try:
+            book = self.orders()
+            if not isinstance(book, list):
+                raise PendingExecution("Incomplete order book during tag recovery")
+            matching = [o for o in book if o.get("tag") == part["tag"]]
+            if any(
+                o["instrument_token"] != intent["key"]
+                or o["product"] != "I"
+                or o["transaction_type"] != intent["side"]
+                for o in matching
+            ):
+                raise ReconciliationError("Client tag conflicts with submitted instrument, side or product")
+            if intent.get("native"):
+                return
+            found = [o["order_id"] for o in matching]
+            if any(not isinstance(oid, str) or not oid for oid in found):
+                raise PendingExecution("Missing order identifier during tag recovery")
+            if set(found).difference(part["ids"]):
+                self._reset_empty_poll(intent, part)
+                part["ids"] = list(dict.fromkeys(part["ids"] + found))
+                durable(self.journal(intent), intent)
+                return
+            # An accepted sibling can coexist with an unindexed residual in a 207 response.
+            # Check absence only when the book also accounts for all previously identified IDs.
+            known_terminal = {o["order_id"] for o in matching if o["status"].lower() in TERMINAL}
+            if not set(part["ids"]).issubset(known_terminal):
+                self._reset_empty_poll(intent, part)
+                return
+            rows = self.position_rows()
+            if not isinstance(rows, list):
+                raise PendingExecution("Incomplete position book during tag recovery")
+            known = set(intent.get("prior_order_ids", []))
+            known.update(oid for child in intent["parts"] for oid in child["ids"])
+            conflict = any(
+                o["order_id"] not in known
+                and o["instrument_token"] == intent["key"]
+                and o["transaction_type"] == intent["side"]
+                and o["product"] == "I"
+                and (
+                    o["status"].lower() not in ("cancelled", "canceled", "rejected")
+                    or int(o["filled_quantity"])
+                )
+                for o in book
+            )
+            positions = [r for r in rows if r["instrument_token"] == intent["key"] and int(r["quantity"])]
+            expected = (
+                0
+                if intent["side"] == "BUY"
+                else intent["before"] - sum(p.get("filled", 0) for p in intent["parts"])
+            )
+            clear = (
+                not conflict
+                and all(r["product"] == "I" for r in positions)
+                and (sum(int(r["quantity"]) for r in positions) == expected)
+            )
+        except Blocked:
+            self._reset_empty_poll(intent, part)
+            raise
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            self._reset_empty_poll(intent, part)
+            raise PendingExecution("Incomplete broker evidence during tag recovery") from exc
+        now = self.limiter.clock()
+        after = max(part.get("retry_not_before", 0), self.limiter.until)
+        same_session = stamp(intent["context"]["time"]).date() == datetime.now(IST).date()
+        if not clear or poll_started < after or now < poll_started or not same_session:
+            self._reset_empty_poll(intent, part)
+            return
+        first = part.get("empty_poll_at")
+        if first is None or first < after or poll_started < first:
+            self._reset_empty_poll(intent, part)
+            part["empty_poll_at"] = now
+        elif poll_started - first >= INDEX_SETTLE_SECONDS and not part.get("nonacceptance_polls"):
+            part.update(nonacceptance_polls=[first, poll_started], confirmed_net=expected)
+            if part["ids"]:
+                part["residual_absent"] = True
+            else:
+                part["status"] = "rejected"
+                part["rejected"].append({"reason": "confirmed non-acceptance", "confirmed_by_polls": True})
+        else:
+            return
+        durable(self.journal(intent), intent)
 
     def _verify_part(self, intent, part):
-        if part["status"] in ("verified", "rejected"):
+        if part.pop("throttle_rejection", False) and not part["ids"]:
+            # Older outstanding journals could mark a 429 rejected after just one book read.
+            if intent.get("complete"):
+                intent["booking_before_recovery"] = dict(id=intent["id"], quantity=intent["filled"],
+                                                         value=intent["value"], fees=intent["fees"])
+            part.update(status="dispatching", rejected=[])
+            durable(self.journal(intent), intent)
+        inferred = part.get("nonacceptance_polls")
+        if part["status"] in ("verified", "rejected") and not inferred:
             return
         part.setdefault("rejected", [])
-        if not part["ids"] or part.get("unknown_residual"):
-            rows = [o for o in self.orders() if o.get("tag") == part["tag"]]
-            if not intent.get("native"):
-                part["ids"] = list(dict.fromkeys(part["ids"] + [o["order_id"] for o in rows]))
+        if not part["ids"] or part.get("unknown_residual") or inferred:
+            self._recover_tag(intent, part)
             if not part["ids"]:
-                if part.get("throttle_rejection"):
-                    part.update(status="rejected", rejected=part["errors"])
-                    durable(self.journal(intent), intent)
                 return
         self.remember(intent)
         ids = [oid for child in intent["parts"] for oid in child["ids"]]
@@ -1048,7 +1236,11 @@ class LiveUpstoxBroker:
             and summary.get("total") == len(details) + len(part["rejected"])
             and bool(part["rejected"])
         )
-        unknown = accepted + rejected_qty < part["size"] and not exhaustive
+        residual = part["size"] - accepted - rejected_qty
+        if residual > 0 and part.get("residual_absent"):
+            part["rejected"].append({"quantity": residual, "reason": "confirmed residual non-acceptance", "confirmed_by_polls": True})
+            rejected_qty += residual
+        unknown = accepted + rejected_qty < part["size"] and (not exhaustive or "retry_not_before" in part)
         if (
             accepted > part["size"]
             or accepted + rejected_qty > part["size"]
@@ -1066,7 +1258,8 @@ class LiveUpstoxBroker:
             fill_time=max(times, default=None),
         )
         durable(self.journal(intent), intent)
-        if open_ids and time.time() - part.get("sent_at", 0) >= self.settings["status_timeout_seconds"]:
+        mandatory_limit = intent["side"] == "SELL" and intent["context"].get("reason") in MANDATORY_EXITS and not part.get("market")
+        if open_ids and (mandatory_limit or time.time() - part.get("sent_at", 0) >= self.settings["status_timeout_seconds"]):
             for oid in open_ids:
                 try:
                     self.cancel(oid)
@@ -1121,8 +1314,13 @@ class LiveUpstoxBroker:
             for part in parent["parts"]:
                 self._verify_part(parent, part)
             expected += sum(p.get("filled", 0) for p in parent["parts"]) - intent["parent_filled_at_submit"]
-        if self.positions().get(intent["key"], 0) != expected:
-            raise PendingExecution("Awaiting verified post-order position")
+        try:
+            if self.positions().get(intent["key"], 0) != expected:
+                raise PendingExecution("Awaiting verified post-order position")
+        except Blocked:
+            for part in intent["parts"]:
+                self._reset_empty_poll(intent, part)
+            raise
         complete = all(p["status"] in ("verified", "rejected") for p in intent["parts"])
         intent.update(
             fill_time=max((p["fill_time"] for p in intent["parts"] if p.get("fill_time")), default=None),

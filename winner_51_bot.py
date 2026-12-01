@@ -106,12 +106,23 @@ def drain_live(c, folder, engine, reason):
     now = datetime.now(IST)
     escalation = now.replace(hour=15, minute=24, second=0, microsecond=0)
 
+    session_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
+    status_interval = min(0.25, c["execution"]["status_poll_seconds"])
+    last_alert, next_alert = None, 0.0
+    deadline_reported = threading.Event()
+
     def deadline_alert():
         broker = engine.broker
-        unresolved = engine.s["position"] or broker.exposure or broker.path.exists() or broker.exit_path.exists()
-        if unresolved and not broker.flat_verified:
+        unresolved = (
+            not broker.flat_verified
+            or engine.s["position"]
+            or broker.path.exists()
+            or broker.exit_path.exists()
+        )
+        if unresolved and not deadline_reported.is_set():
+            deadline_reported.set()
             broker.alert(
-                "Flatness unconfirmed before the 15:25 IST broker square-off. Check the account immediately."
+                "Flatness unconfirmed at the 15:24 IST escalation for broker square-off at 15:25 IST."
             )
 
     timer = threading.Timer(max(0.0, (escalation - now).total_seconds()), deadline_alert)
@@ -120,18 +131,21 @@ def drain_live(c, folder, engine, reason):
     try:
         while True:
             now = datetime.now(IST)
-            # A manual stop can cross the timed liquidation clock during recovery.
+            if now >= escalation:
+                deadline_alert()
             reason = shutdown_reason(c, folder, now, engine) or reason
             engine.latch_shutdown(now, reason)
             try:
-                engine.priority_square_off(now, reason)
+                engine.priority_square_off(now, reason, session_close=session_close)
                 engine.reports()
                 return
             except Blocked as exc:
-                engine.broker.alert(f"{reason}: {exc}; verify working orders and net exposure")
-                if now.strftime("%H:%M") >= "15:30":
-                    raise ReconciliationError("Market closed before verified square-off") from exc
-                time.sleep(min(2.0, c["poll_seconds"]))
+                message = f"{reason}: {exc}; verify working orders and net exposure"
+                if message != last_alert or time.monotonic() >= next_alert:
+                    engine.broker.alert(message)
+                    last_alert, next_alert = message, time.monotonic() + 10
+                # Risk and order status have their own cadence, independent of market-data polling.
+                time.sleep(status_interval)
     finally:
         timer.cancel()
 
@@ -212,6 +226,19 @@ def _run_session(c, folder, api, engine, streams):
     live = engine.live
     if live:
         engine.broker.entry_allowed = lambda: shutdown_reason(c, folder, datetime.now(IST), engine) is None
+
+    def poll_delay(seconds):
+        if not live:
+            return seconds
+        now = datetime.now(IST)
+        if shutdown_reason(c, folder, now, engine):
+            return 0.0
+        h, m = map(int, c["force_exit_clock"].split(":"))
+        cutoff = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if (engine.s.get("position") or {}).get("exit_pending_reason"):
+            seconds = min(seconds, c["execution"]["status_poll_seconds"])
+        return min(seconds, max(0.0, (cutoff - now).total_seconds()))
+
     # Pre-market wait loop
     print(f"{YELLOW}⏳ Checking NSE market status...{RESET}", flush=True)
     while running or live:
@@ -244,7 +271,7 @@ def _run_session(c, folder, api, engine, streams):
                     )
         except Exception as e:
             print(f"[{now_dt.strftime('%H:%M:%S')} IST] ⚠️ Market check retry: {e}", flush=True)
-        time.sleep(4.0)
+        time.sleep(poll_delay(4.0))
 
     if not live and not running:
         return
@@ -267,6 +294,9 @@ def _run_session(c, folder, api, engine, streams):
             try:
                 engine.sync_live(force=streams is None or streams.needs_reconciliation())
             except PendingExecution as exc:
+                reason = shutdown_reason(c, folder, datetime.now(IST), engine)
+                if reason:
+                    return drain_live(c, folder, engine, reason)
                 print(str(exc), flush=True)
                 if engine.s.get("position"):
                     try:
@@ -275,7 +305,7 @@ def _run_session(c, folder, api, engine, streams):
                         raise
                     except Blocked as error:
                         engine.broker.alert(f"Pending execution, awaiting executable risk mark: {error}")
-                time.sleep(poll_sec)
+                time.sleep(poll_delay(poll_sec))
                 continue
         if not live and ((folder / "STOP").exists() or not running) and not engine.s.get("position"):
             print(f"\n{YELLOW}STOP file detected and no open position. Clean shutdown.{RESET}")
@@ -298,7 +328,7 @@ def _run_session(c, folder, api, engine, streams):
             if live:
                 if snapshot_future is None:
                     snapshot_future = snapshot_task(api, pinned)
-                done, _ = wait([snapshot_future], timeout=poll_sec)
+                done, _ = wait([snapshot_future], timeout=poll_delay(poll_sec))
                 if not done:
                     reason = shutdown_reason(c, folder, datetime.now(IST), engine)
                     if reason:
@@ -321,7 +351,7 @@ def _run_session(c, folder, api, engine, streams):
             raise
         except PendingExecution as exc:
             print(str(exc), flush=True)
-            time.sleep(poll_sec)
+            time.sleep(poll_delay(poll_sec))
             continue
         except Exception as exc:
             msg = str(exc)
@@ -350,7 +380,7 @@ def _run_session(c, folder, api, engine, streams):
                     api._status_cache = None
                     api._bars_cache = None
                     api._chain_cache = None
-                time.sleep(10.0 if "429" in msg else 3.0)
+                time.sleep(poll_delay(10.0 if "429" in msg else 3.0))
                 continue
             raise
 
@@ -433,7 +463,7 @@ def _run_session(c, folder, api, engine, streams):
         prev_stop = curr_pos["stop"] if curr_pos else None
 
         engine.reports()
-        time.sleep(poll_sec)
+        time.sleep(poll_delay(poll_sec))
 
     engine.reports()
     pnl = engine.s["equity"] - c["initial_wallet"]

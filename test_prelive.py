@@ -157,6 +157,54 @@ class BrokerScenarios(unittest.TestCase):
         self.b.limiter.reserve()
         self.assertFalse(any(m == "DELETE" for m, *_ in self.api.requests))
 
+    def test_429_delayed_buy_visible_on_second_book_poll_is_booked_once(self):
+        original = self.api.request
+        reads = []
+        elapsed = [100.0]
+        self.b.limiter.clock = lambda: elapsed[0]
+
+        def delayed(method, path, params=None, body=None):
+            result = original(method, path, params, body)
+            if method == "POST":
+                return Response(
+                    429, {"Retry-After": "7"}, {"status": "error", "errors": [{"errorCode": "UDAPI10005"}]}
+                )
+            if self.posts("BUY"):
+                if path.endswith("/retrieve-all"):
+                    reads.append("book")
+                    if reads.count("book") == 1:
+                        return []
+                elif path.endswith("/short-term-positions"):
+                    reads.append("positions")
+                    if reads.count("book") == 1:
+                        return []
+            return result
+
+        with patch.object(self.api, "request", side_effect=delayed):
+            with self.assertRaises(PendingExecution):
+                self.buy(65)
+            self.assertEqual(reads, ["book", "positions"])
+            self.assertTrue(self.e.summary()["unresolved_buy_intent"])
+            self.assertIsNone(self.e.s["position"])
+            self.assertEqual(self.b.limiter.until, 107.0)
+            self.e = QuickPracticeEngine(self.c, self.folder, self.b)
+            with self.assertRaisesRegex(PendingExecution, "unresolved_buy_intent"):
+                self.buy(65)
+            elapsed[0] += 1.5
+            self.e.sync_live(force=True)
+            self.e.sync_live(force=True)
+        self.assertEqual(len(self.posts("BUY")), 1)
+        self.assertEqual(self.e.s["trades_today"], 1)
+        self.assertFalse(self.b.unresolved_buy_intent)
+        self.assertEqual(
+            (self.api.qty[self.o["key"]], self.e.s["position"]["quantity"], self.e.s["cash"]),
+            (65, 65, 50000 - 65 * 25 - 40),
+        )
+        history = json.loads((self.folder / "live_execution.jsonl").read_text())
+        self.assertEqual((history["parts"][0]["ids"], history["filled"]), (["1"], 65))
+        with self.assertRaises(RateLimited):
+            self.b.limiter.reserve()
+
     def test_startup_1154_latches_and_reports_open_exposure(self):
         self.buy(65)
         self.b.close()
@@ -246,6 +294,56 @@ class BrokerScenarios(unittest.TestCase):
         self.assertLess(Clock.now().strftime("%H:%M"), "15:25")
         self.assertTrue(self.e.summary()["flat_verified"])
         self.assertFalse(self.b.path.exists())
+
+    def test_1515_narrow_book_with_one_bid_unit_sells_confirmed_residual_immediately(self):
+        self.o["freeze_quantity"] = 65
+        self.buy(130)
+        self.api.depth = 1
+        self.assertLess((self.api.ask - self.api.bid) / self.api.ask, 0.02)
+        cutoff = NOW.replace(hour=15, minute=15, second=0, microsecond=0)
+        self.at(cutoff)
+        self.e.s["pending"] = {"key": self.o["key"]}
+        market = Mock()
+        with patch("winner_51_bot.time.sleep", side_effect=AssertionError("unexpected polling sleep")):
+            _run_session(self.c, self.folder, market, self.e, None)
+        market.snapshot.assert_not_called()
+        market.get.assert_not_called()
+        self.assertIsNone(self.e.s["pending"])
+        sells = self.posts("SELL")
+        self.assertEqual(
+            [(s["quantity"], s["order_type"], s["market_protection"], s["slice"]) for s in sells],
+            [(65, "MARKET", -1, False), (65, "MARKET", -1, False)],
+        )
+        self.assertTrue(all(s["price"] == 0 for s in sells))
+        self.assertEqual(self.e.s["trades"][0]["reason"], "FORCE_EXIT_CLOCK")
+        self.assertLess(Clock.now(), cutoff + timedelta(minutes=10))
+        self.assertEqual(self.api.qty[self.o["key"]], 0)
+        self.assertTrue(self.e.summary()["flat_verified"])
+        self.assertTrue(all(row["status"] == "complete" for row in self.api.orders.values()))
+
+    def test_expiry_1300_max_hold_falls_back_at_four_percent_spread(self):
+        entry = NOW.replace(hour=12, minute=35, second=0, microsecond=0)
+        self.at(entry)
+        self.o["expiry"] = entry.date().isoformat()
+        self.ctx.update(time=entry.isoformat(), signal_created=entry.isoformat())
+        self.buy(65)
+        self.api.bid, self.api.ask = 24.0, 25.0
+        self.assertAlmostEqual((self.api.ask - self.api.bid) / self.api.ask, 0.04)
+        self.at(entry + timedelta(minutes=25, seconds=-1))
+        self.e.protect_live_on_data_gap(Clock.now())
+        self.assertFalse(self.posts("SELL"))
+        self.at(entry + timedelta(minutes=25))
+        self.e.protect_live_on_data_gap(Clock.now())
+        [sell] = self.posts("SELL")
+        self.assertEqual(
+            (sell["order_type"], sell["quantity"], sell["market_protection"], sell["price"]),
+            ("MARKET", 65, -1, 0),
+        )
+        self.e.sync_live(force=True)
+        self.assertEqual(self.e.s["trades"][0]["reason"], "MAX_HOLD_EXIT")
+        self.assertIsNone(self.e.s["position"])
+        self.assertEqual(self.api.qty[self.o["key"]], 0)
+        self.assertTrue(self.e.summary()["flat_verified"])
 
     def test_morning_expiry_cap_delta_shift_and_ladder(self):
         morning = NOW.replace(hour=11, minute=15)

@@ -30,7 +30,7 @@ from core import (
 from adaptive import PROFILE_KEYS, check_override, check_config, effective_profile, profile_name, regime_metrics, strong_trend
 from market import EnrichedUpstox, _previous_close
 from strategies import rsi
-from live_broker import PendingExecution, ReconciliationError
+from live_broker import MANDATORY_EXITS, PendingExecution, ReconciliationError
 
 FAST_TICK_MIN_VIX = 14.0
 FAST_TICK_MIN_EFFICIENCY = 0.45
@@ -1326,8 +1326,10 @@ class QuickPracticeEngine(PaperEngine):
             self.close(ctx["mark_bid"], now, reason)
         return True
 
-    def close(self, price, now, reason, *, offsets_buy=None):
+    def close(self, price, now, reason, *, offsets_buy=None, unavailable_exit_quote=False):
         p = self.s["position"]
+        if self.live and reason not in MANDATORY_EXITS:
+            reason = self._mandatory_exit_without_mark(now) or reason
         pdir = 1 if p["kind"] == "CE" else -1
         chop_stop = p.get("regime_profile") == "chop" and reason in ("STOP", "BREAKEVEN_STOP", "TRAIL_STOP")
         if self.live:
@@ -1335,7 +1337,14 @@ class QuickPracticeEngine(PaperEngine):
             ctx = dict(time=now.isoformat(), reason=reason, chop_stop=chop_stop)
             if offsets_buy:
                 ctx["offsets_buy"] = offsets_buy
-            return self._execute_live("SELL", p, p["quantity"], ctx)
+            if unavailable_exit_quote:
+                ctx["unavailable_exit_quote"] = True
+            already_protected = p.get("retry_exit_at_market") or unavailable_exit_quote
+            filled = self._execute_live("SELL", p, p["quantity"], ctx)
+            if not filled and not already_protected and reason in MANDATORY_EXITS and p.get("retry_exit_at_market"):
+                # Terminal unfilled LIMIT. The new sale rechecks the broker net and has its own journal.
+                return self._execute_live("SELL", p, p["quantity"], ctx)
+            return filled
         super().close(price, now, reason)
         self.s["trades"][-1].update(
             setup=p.get("setup"),
@@ -1358,11 +1367,19 @@ class QuickPracticeEngine(PaperEngine):
         ctx = dict(intent["context"])
         if intent.get("fill_time"):
             ctx["time"] = intent["fill_time"]
-        if s.get("last_live_intent") == intent["id"]:
-            self.broker.acknowledge(intent)
-            return
         progress = s.setdefault("live_progress", {})
-        booked = progress.get(intent["id"], dict(id=intent["id"], quantity=0, value=0.0, fees=0.0))
+        booked = progress.get(intent["id"])
+        if s.get("last_live_intent") == intent["id"] and booked is None:
+            last = s.get("last_live_booking") or intent.get("booking_before_recovery")
+            if last is None or (last["quantity"], last["value"], last["fees"]) == (
+                intent["filled"], intent["value"], intent["fees"]
+            ):
+                self.broker.acknowledge(intent)
+                return
+            # A late tagged fill can supersede inferred absence between the wallet save and ack.
+            booked = last
+        if booked is None:
+            booked = dict(id=intent["id"], quantity=0, value=0.0, fees=0.0)
         buy = intent["side"] == "BUY"
         expected = intent["before"] + (booked["quantity"] if buy else -booked["quantity"])
         expected -= self.broker.offset_quantity(intent)
@@ -1445,7 +1462,16 @@ class QuickPracticeEngine(PaperEngine):
                 self._post_close(1 if p["kind"] == "CE" else -1, stamp(ctx["time"]), ctx["chop_stop"])
                 self.log("LIVE_EXIT", stamp(ctx["time"]), **trade)
         if intent["complete"]:
+            if buy:
+                s["pending"] = None
+            elif s["position"] and any(
+                not part.get("market") and part.get("filled", 0) < part["size"]
+                and (part["ids"] or part.get("http_status") or part.get("nonacceptance_polls"))
+                for part in intent["parts"]
+            ):
+                s["position"]["retry_exit_at_market"] = True
             s["last_live_intent"] = intent["id"]
+            s["last_live_booking"] = dict(id=intent["id"], quantity=total, value=value, fees=intent["fees"])
             progress.pop(intent["id"], None)
         else:
             progress[intent["id"]] = dict(id=intent["id"], quantity=total, value=value, fees=intent["fees"])
@@ -1493,6 +1519,40 @@ class QuickPracticeEngine(PaperEngine):
                 "Booked verified partial fills; outstanding children require reconciliation"
             )
 
+    def _held_profile(self, position, now, metrics):
+        if not self._base_c.get("adaptive_routing"):
+            return self.c
+        return effective_profile(
+            self._base_c,
+            position.get("regime_profile", "normal"),
+            metrics,
+            position.get("expiry"),
+            now,
+            "FAST_TICK_BREAKOUT" if position.get("tick_risk") else position.get("setup"),
+            position.get("entry_vix"),
+        )
+
+    def _mandatory_exit_without_mark(self, now):
+        """Clock deadlines and already-latched risk decisions survive unavailable depth."""
+        s, p = self.s, self.s["position"]
+        if s["capital_halted"] or s["daily_loss_halted"]:
+            return "ACCOUNT_RISK_EXIT"
+        if s["daily_floor_halted"]:
+            return "DAILY_PROFIT_FLOOR"
+        if now.strftime("%H:%M") >= self._base_c["force_exit_clock"]:
+            return "FORCE_EXIT_CLOCK"
+        if p.get("exit_pending_reason") in MANDATORY_EXITS:
+            return p["exit_pending_reason"]
+        metrics = self._metrics or {"efficiency": 0.0, "separation": 0.0, "trend": 0}
+        c = self._held_profile(p, now, metrics)
+        if (now - stamp(p["entered"])).total_seconds() >= self._hold_limit_seconds(p, c):
+            return "MAX_HOLD_EXIT"
+        return None
+
+    @staticmethod
+    def _hold_limit_seconds(p, c):
+        return min(p.get("max_hold_minutes", c["max_hold_minutes"]), c["max_hold_minutes"]) * 60
+
     def mark_position(self, bid, now, *, snap=None, metrics=None):
         """Apply the complete held-position policy to one executable bid."""
         now = now.astimezone(IST)
@@ -1506,16 +1566,7 @@ class QuickPracticeEngine(PaperEngine):
         routing = self._base_c.get("adaptive_routing")
         metrics = metrics or self._metrics or {"efficiency": 0.0, "separation": 0.0, "trend": 0}
         if routing and snap is None:
-            setup = "FAST_TICK_BREAKOUT" if p.get("tick_risk") else p.get("setup")
-            c = effective_profile(
-                self._base_c,
-                p.get("regime_profile", "normal"),
-                metrics,
-                p.get("expiry"),
-                now,
-                setup,
-                p.get("entry_vix"),
-            )
+            c = self._held_profile(p, now, metrics)
         qty = p["quantity"]
         cash = self.risk_cash()
         exit_fee = c["fee_per_side"]
@@ -1560,12 +1611,15 @@ class QuickPracticeEngine(PaperEngine):
             return "DAILY_PROFIT_FLOOR"
         if now.strftime("%H:%M") >= c["force_exit_clock"]:
             return "FORCE_EXIT_CLOCK" if self.live or self.replay else "SESSION_OR_KILL"
-        if p.get("exit_pending_reason"):
-            return p["exit_pending_reason"]
+        pending_exit = p.get("exit_pending_reason")
+        if pending_exit and (not self.live or pending_exit in MANDATORY_EXITS):
+            return pending_exit
         if bid <= p["stop"]:
             if p["stop"] > p["entry"] * (1 + c["breakeven_lock_fraction"] + 1e-5):
                 return "TRAIL_STOP"
             return "BREAKEVEN_STOP" if p["stop"] >= p["entry"] else "STOP"
+        if pending_exit:
+            return pending_exit
         if bid >= p["target"]:
             return "TARGET"
         held_sec = (now - stamp(p["entered"])).total_seconds()
@@ -1584,7 +1638,7 @@ class QuickPracticeEngine(PaperEngine):
                 direction = 1 if p["kind"] == "CE" else -1
                 if direction * (closes[-1] - ema(closes, 21)) < 0 and direction * hist < 0:
                     return "EARLY_STALL_EXIT"
-        if held_sec >= min(p.get("max_hold_minutes", c["max_hold_minutes"]), c["max_hold_minutes"]) * 60:
+        if held_sec >= self._hold_limit_seconds(p, c):
             return "MAX_HOLD_EXIT"
         if (self.folder / "STOP").exists():
             return "SESSION_OR_KILL"
@@ -1606,13 +1660,40 @@ class QuickPracticeEngine(PaperEngine):
             return
         self.mark_stream_ticks(now)
         self.save()
-        bid = self.broker.quote(p["key"], protect_spread=False)[0]
-        reason = self.mark_position(bid, now)
+        try:
+            bid = self.broker.quote(p["key"], protect_spread=False)[0]
+        except ReconciliationError:
+            raise
+        except Blocked:
+            reason = self._mandatory_exit_without_mark(now)
+            if not reason:
+                raise
+            bid = None
+        else:
+            reason = self.mark_position(bid, now)
         if reason:
             p["exit_pending_reason"] = reason
         self.save()
-        if reason and not self.broker.path.exists():
-            self.close(bid, now, reason)
+        if not reason or self.broker.exit_path.exists():
+            return
+        offsets_buy = None
+        if self.broker.path.exists():
+            parent = json.loads(self.broker.path.read_text())
+            if reason not in MANDATORY_EXITS:
+                return
+            if parent["side"] == "SELL":
+                if not any(not part.get("market") for part in parent["parts"]):
+                    return
+                self.broker.cancel_owned()
+                self._apply_verified(self.broker.resolve())
+                if not self.s["position"]:
+                    return
+            else:
+                self.broker.cancel_owned()
+                if self.broker.positions().get(p["key"], 0) != p["quantity"]:
+                    raise PendingExecution("Awaiting buy fills racing cancellation before protective sale")
+                offsets_buy = parent["id"]
+        self.close(bid, now, reason, offsets_buy=offsets_buy, unavailable_exit_quote=bid is None)
 
     def latch_shutdown(self, now, reason):
         s = self.s
@@ -1624,7 +1705,7 @@ class QuickPracticeEngine(PaperEngine):
             s.update(shutdown_reason=reason, shutdown_day=now.date().isoformat(), pending=None)
             PaperEngine.save(self)
 
-    def priority_square_off(self, now, reason):
+    def priority_square_off(self, now, reason, *, session_close=None):
         self.latch_shutdown(now, reason)
         broker = self.broker
         cancelling = broker.cancel_owned()
@@ -1641,6 +1722,9 @@ class QuickPracticeEngine(PaperEngine):
         position = self.s["position"]
         broker.reconcile(position, funds=False, pending_buy=parent)
         if position:
+            # Keep reconciling broker square-off after the close. A new V3 order could become an AMO.
+            if session_close and datetime.now(IST) >= session_close:
+                raise PendingExecution("Market closed with unresolved exposure, monitoring broker square-off")
             if reason == "SESSION_OR_KILL":
                 bid = broker.quote(position["key"], protect_spread=False)[0]
                 risk = self.mark_position(bid, now)
@@ -1652,7 +1736,7 @@ class QuickPracticeEngine(PaperEngine):
             raise PendingExecution("Square-off is awaiting terminal child evidence")
         # Even a terminal sell ack cannot establish account flatness by itself.
         broker.reconcile(self.s["position"], funds=False)
-        if self.s["position"] or broker.path.exists():
+        if not broker.flat_verified:
             raise PendingExecution("Square-off still has confirmed or unresolved exposure")
 
     def sync_live(self, force=False):
@@ -1661,6 +1745,10 @@ class QuickPracticeEngine(PaperEngine):
             force = True
         if self.broker.path.exists():
             self._apply_verified(self.broker.resolve())
+            force = True
+        pos = self.s["position"]
+        if pos and pos.get("retry_exit_at_market") and pos.get("exit_pending_reason") in MANDATORY_EXITS:
+            self.close(None, datetime.now(IST), pos["exit_pending_reason"])
             force = True
         if (
             force
@@ -1793,10 +1881,16 @@ class QuickPracticeEngine(PaperEngine):
             p = s["position"]
             if p:
                 self.mark_stream_ticks(now)
-                bid = self._exit_bid(options, p, now)
-                reason = self.mark_position(bid, now, snap=snap, metrics=metrics)
-                if reason:
-                    self.close(bid, now, reason)
+                try:
+                    bid = self._exit_bid(options, p, now)
+                except Blocked:
+                    if not self.live:
+                        raise
+                    self.protect_live_on_data_gap(now)
+                else:
+                    reason = self.mark_position(bid, now, snap=snap, metrics=metrics)
+                    if reason:
+                        self.close(bid, now, reason)
 
             if not s["position"]:
                 self._track_daily_floor(self.risk_cash())
@@ -1965,6 +2059,7 @@ class QuickPracticeEngine(PaperEngine):
         )
         if self.live:
             result.update(flat_verified=self.broker.flat_verified and not self.s["position"],
+                          unresolved_buy_intent=self.broker.unresolved_buy_intent,
                           broker_risk=self.s.get("broker_risk"), entry_halt=self.broker.entry_halt,
                           broker_exposure=self.broker.exposure,
                           fees="Verified fill charges where reported, otherwise broker quote reserve; account F&O charges reconciled separately")
