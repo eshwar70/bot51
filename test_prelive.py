@@ -149,7 +149,9 @@ class BrokerScenarios(unittest.TestCase):
         self.assertEqual(len(self.posts("BUY")), 1)
         self.assertEqual(self.e.s["position"]["quantity"], 65)
         paths = [p for _, p, _, _ in self.api.requests]
-        self.assertIn("/v2/order/retrieve-all", paths[paths.index("/v2/order/details") - 2 :])
+        recovery = paths[paths.index("/v3/order/place") + 1:paths.index("/v2/order/details")]
+        self.assertIn("/v2/order/retrieve-all", recovery)
+        self.assertIn("/v2/order/history", recovery)
         fake_time[0] += 6.99
         with self.assertRaises(RateLimited):
             self.b.cancel("1")
@@ -174,6 +176,10 @@ class BrokerScenarios(unittest.TestCase):
                     reads.append("book")
                     if reads.count("book") == 1:
                         return []
+                elif path.endswith("/order/history"):
+                    reads.append("history")
+                    if reads.count("book") == 1:
+                        return []
                 elif path.endswith("/short-term-positions"):
                     reads.append("positions")
                     if reads.count("book") == 1:
@@ -183,7 +189,7 @@ class BrokerScenarios(unittest.TestCase):
         with patch.object(self.api, "request", side_effect=delayed):
             with self.assertRaises(PendingExecution):
                 self.buy(65)
-            self.assertEqual(reads, ["book", "positions"])
+            self.assertCountEqual(reads, ["book", "history", "positions"])
             self.assertTrue(self.e.summary()["unresolved_buy_intent"])
             self.assertIsNone(self.e.s["position"])
             self.assertEqual(self.b.limiter.until, 107.0)
@@ -204,6 +210,73 @@ class BrokerScenarios(unittest.TestCase):
         self.assertEqual((history["parts"][0]["ids"], history["filled"]), (["1"], 65))
         with self.assertRaises(RateLimited):
             self.b.limiter.reserve()
+
+    def test_429_fill_after_two_empty_polls_beats_a_new_entry_at_nine_seconds(self):
+        original = self.api.request
+        self.b.limiter.clock = lambda: Clock.now().timestamp()
+        posted = {}
+        probes = []
+        book = "/v2/order/retrieve-all"
+        history = "/v2/order/history"
+        positions = "/v2/portfolio/short-term-positions"
+
+        def delayed(method, path, params=None, body=None):
+            if method == "POST" and path == "/v3/order/place":
+                self.api.requests.append((method, path, params, body))
+                posted.update(body)
+                return Response(
+                    429, {"Retry-After": "7"}, {"status": "error", "errors": [{"errorCode": "UDAPI10005"}]}
+                )
+            if path == "/v2/order/details":
+                self.api.requests.append((method, path, params, body))
+                return Response(404, {}, {"status": "error", "errors": [{"errorCode": "UDAPI100010"}]})
+            result = original(method, path, params, body)
+            if posted and path in (book, history, positions):
+                probes.append(path)
+                if path == history:
+                    self.assertEqual(params, {"tag": posted["tag"]})
+                if path == book:
+                    return []  # The tag history is indexed before the order book.
+                if path == history and result:
+                    return [{**result[0], "status": "open", "filled_quantity": 0}, *result]
+            return result
+
+        with patch.object(self.api, "request", side_effect=delayed):
+            with self.assertRaises(PendingExecution):
+                self.buy(65)
+            empty_polls = []
+            for seconds in (7.0, 8.5):
+                self.at(NOW + timedelta(seconds=seconds))
+                probes.clear()
+                with self.assertRaises(PendingExecution):
+                    self.e.sync_live(force=True)
+                self.assertTrue(self.b.unresolved_buy_intent)
+                empty_polls.append(set(probes))
+                self.assertIsNone(self.e.s["position"])
+            for observed in empty_polls:
+                self.assertTrue({book, history, positions}.issubset(observed))
+
+            self.at(NOW + timedelta(seconds=9))
+            oid = self.api.fill(self.o["key"], 65, "BUY", posted["tag"], self.api.ask)
+            trigger = {**self.ctx, "time": Clock.now().isoformat(), "signal_created": Clock.now().isoformat()}
+            self.e.s["pending"] = {"key": self.o["key"], "created": trigger["time"]}
+            with self.assertRaisesRegex(PendingExecution, "unresolved_buy_intent"):
+                self.e._execute_live("BUY", self.o, 65, trigger)
+            probes.clear()
+            self.e.sync_live(force=True)
+            self.assertTrue({book, history, positions}.issubset(probes))
+            with self.assertRaisesRegex(Blocked, "already open"):
+                self.e._execute_live("BUY", self.o, 65, trigger)
+            self.e.sync_live(force=True)
+
+        self.assertEqual(len(self.posts("BUY")), 1)
+        self.assertFalse(self.b.unresolved_buy_intent)
+        self.assertIsNone(self.e.s["pending"])
+        self.assertEqual(self.e.s["trades_today"], 1)
+        self.assertEqual((self.api.qty[self.o["key"]], self.e.s["position"]["quantity"]), (65, 65))
+        self.assertEqual(self.e.s["cash"], 50000 - 65 * 25 - 40)
+        intent = json.loads((self.folder / "live_execution.jsonl").read_text())
+        self.assertEqual((intent["parts"][0]["ids"], intent["filled"]), ([oid], 65))
 
     def test_startup_1154_latches_and_reports_open_exposure(self):
         self.buy(65)
@@ -556,6 +629,7 @@ class BrokerScenarios(unittest.TestCase):
 
     def test_confirmed_429_rejection_looks_up_tag_and_requires_fresh_buy(self):
         original = self.api.request
+        self.b.limiter.clock = lambda: Clock.now().timestamp()
 
         def throttled(method, path, params=None, body=None):
             if method == "POST":
@@ -563,19 +637,43 @@ class BrokerScenarios(unittest.TestCase):
                 raise BrokerHTTPError(
                     path, Response(429, {}, {"status": "error", "errors": [{"errorCode": "UDAPI10005"}]})
                 )
+            if path == "/v2/order/history":
+                self.api.requests.append((method, path, params, body))
+                return Response(404, {}, {"status": "error", "errors": [{"errorCode": "UDAPI100010"}]})
             return original(method, path, params, body)
 
         with patch.object(self.api, "request", side_effect=throttled):
-            self.assertFalse(self.buy())
+            with self.assertRaises(PendingExecution):
+                self.buy()
+            for seconds in (1, 2.5, 29.999):
+                self.at(NOW + timedelta(seconds=seconds))
+                with self.assertRaises(PendingExecution):
+                    self.e.sync_live(force=True)
+                self.assertTrue(self.b.unresolved_buy_intent)
+            self.at(NOW + timedelta(seconds=30))
+            self.e.s["pending"] = {"key": self.o["key"], "created": NOW.isoformat()}
             self.e.sync_live(force=True)
+            self.e.sync_live(force=True)
+            self.b.close()
+            self.b = LiveUpstoxBroker(self.c, self.folder, transport=self.api)
+            self.b.start()
+            self.addCleanup(self.b.close)
+            self.e = QuickPracticeEngine(self.c, self.folder, self.b)
+            with self.assertRaisesRegex(Blocked, "Buy signal already submitted"):
+                self.buy()
+
         self.assertIsNone(self.e.s["position"])
-        paths = [(method, path) for method, path, _, _ in self.api.requests]
-        self.assertIn(
-            ("GET", "/v2/order/retrieve-all"), paths[paths.index(("POST", "/v3/order/place")) + 1 :]
+        recovery = [path for _, path, _, _ in self.api.requests]
+        recovery = recovery[recovery.index("/v3/order/place") + 1 :]
+        self.assertTrue(
+            {"/v2/order/retrieve-all", "/v2/order/history", "/v2/portfolio/short-term-positions"}.issubset(
+                recovery
+            )
         )
         self.assertEqual(len(self.posts("BUY")), 1)
         self.assertIsNone(self.e.s["pending"])
         self.assertFalse(self.b.path.exists())
+        self.assertEqual(self.e.s["cash"], 50000)
 
     def test_every_order_endpoint_shares_account_mutation_quota(self):
         self.b.limiter = OrderLimiter(clock=lambda: 100.0)

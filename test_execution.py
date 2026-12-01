@@ -83,6 +83,8 @@ class ExchangeDouble:
             return [dict(instrument_token=k, quantity=v, product="I") for k, v in self.qty.items()]
         if path.endswith("/retrieve-all"):
             return list(self.orders.values())
+        if path.endswith("/order/history"):
+            return [row for row in self.orders.values() if row["tag"] == params["tag"]]
         if path.endswith("/quotes"):
             k = params["instrument_key"]
             return {

@@ -252,6 +252,7 @@ class LiveUpstoxBroker:
         self.owned_ids = set()
         self.filled_tags = set()
         self.completed = {}
+        self.spent_buy_signals = set()  # Rebuilt from ambiguous attempts in the execution journal.
         self.offset_sales = {}
 
     @property
@@ -414,7 +415,15 @@ class LiveUpstoxBroker:
                 self.offset_sales[intent["id"]] = (intent["offsets_buy"], intent["filled"])
         if intent.get("fill_time") and "fees" in intent:
             self.fee_ledger[intent["id"]] = (stamp(intent["fill_time"]).date().isoformat(), intent["fees"])
-        for part in intent.get("parts", []):
+        parts = intent.get("parts", [])
+        if intent["side"] == "BUY" and any(
+            p.get("ambiguous_ack") or p.get("recovered_by_tag") or p.get("nonacceptance_polls")
+            or "retry_not_before" in p for p in parts
+        ):
+            created = intent.get("context", {}).get("signal_created")
+            if created:
+                self.spent_buy_signals.add((intent["key"], stamp(created)))
+        for part in parts:
             if part.get("fill_time"):
                 day = stamp(part["fill_time"]).date().isoformat()
                 for oid, fill in part.get("fills", {}).items():
@@ -426,6 +435,17 @@ class LiveUpstoxBroker:
 
     def orders(self):
         return self._get("/v2/order/retrieve-all")
+
+    def _buy_history(self, tag):
+        try:
+            rows = self._get("/v2/order/history", {"tag": tag})
+        except BrokerHTTPError as exc:
+            if exc.response.status in (400, 404) and exc.response.codes == {"UDAPI100010"}:
+                return []  # A valid tag lookup with no indexed order yet.
+            raise
+        if not isinstance(rows, list):
+            raise PendingExecution("Incomplete buy order history")
+        return rows
 
     def position_rows(self):
         return self._get("/v2/portfolio/short-term-positions")
@@ -870,6 +890,10 @@ class LiveUpstoxBroker:
         ):
             raise Blocked("Invalid live side or strategy-owned quantity")
         if side == "BUY":
+            if position:
+                raise RejectedOrder("A strategy position is already open")
+            if (key, stamp(context["signal_created"])) in self.spent_buy_signals:
+                raise RejectedOrder("Buy signal already submitted")
             self.guard_buy(context)
         prior_orders = self.reconcile(position, key, funds=(side == "BUY"), pending_buy=parent)
         sizes = self.slice_sizes(option, qty)
@@ -929,7 +953,7 @@ class LiveUpstoxBroker:
                 rejected=[],
                 market=market,
                 status="dispatching",
-                sent_at=time.time(),
+                sent_at=self.limiter.clock(),
                 bid=bid,
             )
             if side == "BUY":
@@ -979,17 +1003,17 @@ class LiveUpstoxBroker:
                 if self.entry_halt:
                     self.alert(exc, self.exposure)
             except PendingExecution:
+                part["ambiguous_ack"] = True
                 durable(self.journal(intent), intent)
                 if len(intent["parts"]) == 1:
                     raise
                 break
+            if part["status"] == "dispatching":
+                part["ambiguous_ack"] = True
             durable(self.journal(intent), intent)
             self._verify_part(intent, part)
             if part["status"] == "dispatching" and not any(p.get("filled") for p in intent["parts"]):
-                if side == "BUY" and not position and "retry_not_before" in part:
-                    self._settle_short_throttle(intent, part)
-                if part["status"] == "dispatching":
-                    raise PendingExecution(f"Unconfirmed {side} awaiting order book and position evidence")
+                raise PendingExecution(f"Unconfirmed {side} awaiting broker evidence")
             if part["status"] == "accepted" and not any(p.get("filled") for p in intent["parts"]):
                 raise PendingExecution("Awaiting terminal status after cancel or dispatch")
             if part.get("filled") != planned or part["status"] != "verified":
@@ -1037,25 +1061,6 @@ class LiveUpstoxBroker:
             if not ids:
                 part["status"] = "dispatching"
 
-    def _settle_short_throttle(self, intent, part):
-        # A flat entry may finish a short cooldown within one normal cycle. Longer waits and
-        # partially filled entries immediately yield to the risk loop with the journal intact.
-        wait = max(0.0, part["retry_not_before"] - self.limiter.clock())
-        span = wait + INDEX_SETTLE_SECONDS
-        cutoff = min(self.config["force_exit_clock"], intent["context"]["entry_end_clock"])
-        if (
-            span > self.config["poll_seconds"]
-            or not self.entry_allowed()
-            or (datetime.now(IST) + timedelta(seconds=span)).strftime("%H:%M") >= cutoff
-        ):
-            return
-        if wait:
-            time.sleep(wait)
-            self._verify_part(intent, part)
-        if part.get("empty_poll_at") is not None and not part["ids"] and self.entry_allowed():
-            time.sleep(INDEX_SETTLE_SECONDS)
-            self._verify_part(intent, part)
-
     def _reset_empty_poll(self, intent, part):
         if part.pop("empty_poll_at", None) is None:
             return
@@ -1069,14 +1074,22 @@ class LiveUpstoxBroker:
         durable(self.journal(intent), intent)
 
     def _recover_tag(self, intent, part):
-        # Poll both complete broker views. A new same-contract order without our tag is a
-        # conflict, never ownership evidence. A daily book cannot disprove yesterday's order.
+        # A new same-contract order without our tag is a conflict, not ownership evidence.
+        # The current trading day's orders cannot establish absence in a prior session.
         poll_started = self.limiter.clock()
+        buy = intent["side"] == "BUY"
         try:
             book = self.orders()
             if not isinstance(book, list):
                 raise PendingExecution("Incomplete order book during tag recovery")
             matching = [o for o in book if o.get("tag") == part["tag"]]
+            history = self._buy_history(part["tag"]) if buy else []
+            if any(o.get("tag") != part["tag"] for o in history):
+                raise ReconciliationError("Order history returned a different buy tag")
+            matching.extend(history)
+            rows = self.position_rows()
+            if not isinstance(rows, list):
+                raise PendingExecution("Incomplete position book during tag recovery")
             if any(
                 o["instrument_token"] != intent["key"]
                 or o["product"] != "I"
@@ -1085,24 +1098,23 @@ class LiveUpstoxBroker:
             ):
                 raise ReconciliationError("Client tag conflicts with submitted instrument, side or product")
             if intent.get("native"):
-                return
+                return history
             found = [o["order_id"] for o in matching]
             if any(not isinstance(oid, str) or not oid for oid in found):
                 raise PendingExecution("Missing order identifier during tag recovery")
             if set(found).difference(part["ids"]):
                 self._reset_empty_poll(intent, part)
                 part["ids"] = list(dict.fromkeys(part["ids"] + found))
+                if buy:
+                    part["recovered_by_tag"] = True
                 durable(self.journal(intent), intent)
-                return
+                return history
             # An accepted sibling can coexist with an unindexed residual in a 207 response.
             # Check absence only when the book also accounts for all previously identified IDs.
             known_terminal = {o["order_id"] for o in matching if o["status"].lower() in TERMINAL}
             if not set(part["ids"]).issubset(known_terminal):
                 self._reset_empty_poll(intent, part)
-                return
-            rows = self.position_rows()
-            if not isinstance(rows, list):
-                raise PendingExecution("Incomplete position book during tag recovery")
+                return history
             known = set(intent.get("prior_order_ids", []))
             known.update(oid for child in intent["parts"] for oid in child["ids"])
             conflict = any(
@@ -1117,11 +1129,9 @@ class LiveUpstoxBroker:
                 for o in book
             )
             positions = [r for r in rows if r["instrument_token"] == intent["key"] and int(r["quantity"])]
-            expected = (
-                0
-                if intent["side"] == "BUY"
-                else intent["before"] - sum(p.get("filled", 0) for p in intent["parts"])
-            )
+            # Confirm the absence of an extra fill even when a sibling was already booked.
+            filled = sum(child.get("filled", 0) for child in intent["parts"])
+            expected = intent["before"] + (filled if buy else -filled) - self.offset_quantity(intent)
             clear = (
                 not conflict
                 and all(r["product"] == "I" for r in positions)
@@ -1136,23 +1146,55 @@ class LiveUpstoxBroker:
         now = self.limiter.clock()
         after = max(part.get("retry_not_before", 0), self.limiter.until)
         same_session = stamp(intent["context"]["time"]).date() == datetime.now(IST).date()
+        # sent_at is journaled before dispatch. Recovery keeps the original deadline on restart.
+        deadline = finite(part["sent_at"]) + self.config["pending_ttl_seconds"] if buy else after
+        if part.get("nonacceptance_polls") and poll_started < deadline:
+            self._reset_empty_poll(intent, part)  # Discard an early inference in a pre-upgrade journal.
         if not clear or poll_started < after or now < poll_started or not same_session:
             self._reset_empty_poll(intent, part)
-            return
+            return history
         first = part.get("empty_poll_at")
         if first is None or first < after or poll_started < first:
             self._reset_empty_poll(intent, part)
             part["empty_poll_at"] = now
-        elif poll_started - first >= INDEX_SETTLE_SECONDS and not part.get("nonacceptance_polls"):
+        elif (
+            poll_started - first >= INDEX_SETTLE_SECONDS
+            and not part.get("nonacceptance_polls")
+            and poll_started >= deadline
+        ):
             part.update(nonacceptance_polls=[first, poll_started], confirmed_net=expected)
             if part["ids"]:
                 part["residual_absent"] = True
             else:
                 part["status"] = "rejected"
-                part["rejected"].append({"reason": "confirmed non-acceptance", "confirmed_by_polls": True})
+                reason = "buy intent expired without broker evidence" if buy else "confirmed non-acceptance"
+                part["rejected"].append({"reason": reason, "confirmed_by_polls": True})
         else:
-            return
+            return history
         durable(self.journal(intent), intent)
+        return history
+
+    def _child_details(self, oid, history):
+        try:
+            return self._get("/v2/order/details", {"order_id": oid})
+        except BrokerHTTPError as exc:
+            if exc.response.status not in (400, 404) or exc.response.codes != {"UDAPI100010"}:
+                raise
+            # History may index a terminal fill before the details endpoint. Match one order ID,
+            # never sum its lifecycle events. Conflicting terminal records require another poll.
+            terminal = [
+                row for row in history if row["order_id"] == oid and row["status"].lower() in TERMINAL
+            ]
+            if not terminal:
+                raise
+            last = terminal[-1]
+            for row in terminal[:-1]:
+                if (row["filled_quantity"], row["average_price"]) != (
+                    last["filled_quantity"],
+                    last["average_price"],
+                ):
+                    raise PendingExecution("Conflicting terminal fills in tagged buy history") from exc
+            return last
 
     def _verify_part(self, intent, part):
         if part.pop("throttle_rejection", False) and not part["ids"]:
@@ -1166,15 +1208,19 @@ class LiveUpstoxBroker:
         if part["status"] in ("verified", "rejected") and not inferred:
             return
         part.setdefault("rejected", [])
-        if not part["ids"] or part.get("unknown_residual") or inferred:
-            self._recover_tag(intent, part)
+        history = []
+        if (
+            not part["ids"] or part.get("unknown_residual") or inferred or part.get("recovered_by_tag")
+            or (intent["side"] == "BUY" and "retry_not_before" in part)
+        ):
+            history = self._recover_tag(intent, part)
             if not part["ids"]:
                 return
         self.remember(intent)
         ids = [oid for child in intent["parts"] for oid in child["ids"]]
         if len(set(ids)) != len(ids):
             raise ReconciliationError("Order identifiers overlap across slices")
-        details = [self._get("/v2/order/details", {"order_id": oid}) for oid in part["ids"]]
+        details = [self._child_details(oid, history) for oid in part["ids"]]
         filled = 0
         value = fees = 0.0
         open_ids, times, breakdown = [], [], {}
@@ -1259,7 +1305,7 @@ class LiveUpstoxBroker:
         )
         durable(self.journal(intent), intent)
         mandatory_limit = intent["side"] == "SELL" and intent["context"].get("reason") in MANDATORY_EXITS and not part.get("market")
-        if open_ids and (mandatory_limit or time.time() - part.get("sent_at", 0) >= self.settings["status_timeout_seconds"]):
+        if open_ids and (mandatory_limit or self.limiter.clock() - part.get("sent_at", 0) >= self.settings["status_timeout_seconds"]):
             for oid in open_ids:
                 try:
                     self.cancel(oid)
