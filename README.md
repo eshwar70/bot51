@@ -2,89 +2,65 @@
 
 The **Undefeated Champion Bot (`A19 [g]` / `Chennai_WideRunner_32 [g]`)** from the 51-bot Master Cross-Tournament (`50-0-0`, `150 / 150` points across all `1,275` pairwise head-to-head matchups).
 
-This directory is completely **self-contained and standalone**. All execution code, strategy logic, market adapters, configurations, and historical/live trading results are included directly within this folder.
+The ₹50,000 configuration runs the four tournament setups with adaptive exits and sizing. Practice is the default. Production order submission requires explicit live mode.
 
----
+## Run the bot
 
-## 🚀 Quickstart: How to Run
-
-### Prerequisites
-- **Python 3.9+** (Pure standard library — zero external `pip` packages required; see `requirements.txt`).
-- **Upstox API v2 Access Token** (`UPSTOX_ACCESS_TOKEN` environment variable or enter when prompted; see `.env.example`).
+Use Python 3.10+ and set `UPSTOX_ACCESS_TOKEN`, or enter it at the terminal prompt. Replay and REST practice use the standard library. Install the pinned SDK for market and portfolio WebSockets.
 
 ```bash
-git clone https://github.com/eshwar70/bot51.git
-cd bot51
-```
-
-### 1. One-Click Live Practice Trading
-Run live paper trading against the live NSE market stream via Upstox API:
-```bash
-# Easy launcher:
-python3 run_live.py
-
-# Or on Mac / Linux:
-./Run_Bot.sh
-
-# Or on Windows:
-Run_Bot.bat
-```
-*(Prompts for `UPSTOX_ACCESS_TOKEN` if not set in your environment).*
-
-### 2. Full Bot CLI (`winner_51_bot.py`)
-```bash
-# Run live paper trading with customized initial wallet:
-python3 winner_51_bot.py run --wallet 50000
-
-# View bot strategy parameters, VIX regimes, and trailing stop ladder:
+python3 -m pip install -r requirements.txt
 python3 winner_51_bot.py status
-
-# Replay any recorded snapshots:
-python3 winner_51_bot.py replay --input results/nov_13_2026_live/snapshots.jsonl
+python3 winner_51_bot.py run --folder adaptive_practice_session
+python3 -m unittest discover -v
 ```
 
-### 3. Run Self-Test Suite
+The existing `run_live.py`, `Run_Bot.sh` and `Run_Bot.bat` launch practice. Start the upgraded practice configuration in a fresh folder if the old wallet fingerprint differs. Live and practice each require their own persistent directory. The bot refreshes the 50 constituents into the session directory. Use `--constituents-csv PATH` to supply the official daily CSV when the download is unavailable.
+
+### Live execution
+
+Use an order-enabled token and the static IP registered with Upstox. Set `execution.algo_name` when the app has an exchange-approved strategy. Reuse the same live directory and account on restart. [Upstox order API](https://upstox.com/developer/api-documentation/v3/place-order/) · [Static IP and algo app setup](https://upstox.com/developer/api-documentation/announcements/algo-trading-circular/)
+
 ```bash
-python3 test_bot.py
+python3 winner_51_bot.py run --mode live --confirm-live --folder live_order_session
 ```
 
----
+Live runs record confirmed child-order fill quantities and weighted prices. Fees remain estimates of ₹40 per filled child per side. The default marketable IOC limit requires a fresh order book within 2% spread. It caps requests at the smaller of 1,755 units and 27 actual contract lots. Upstox auto-slicing applies the instrument freeze quantity, or the adapter applies it locally with auto-slicing disabled. Contract metadata supplies the lot and tick sizes. [Contract metadata](https://upstox.com/developer/api-documentation/get-option-contracts/)
 
-## 🏛️ Core Strategy Architecture
+The market WebSocket covers spot, VIX, constituents and quoted option strikes. A stale or missing subscription falls back to REST per instrument. Live portfolio notifications and reconnects trigger a broker order and position check. An unconfirmed submission is journaled in `live_intent.json`. On restart the bot reconciles it by tag or recorded order IDs before it can submit another order. If the broker cannot confirm the outcome or a position differs, review the broker order book and the journal together. Retain the journal and wallet throughout reconciliation. [Upstox V3 market feed](https://upstox.com/developer/api-documentation/v3/get-market-data-feed/)
 
-1. **Dual VIX Regime Engine:**
-   - **Low-VIX Regime (`VIX < 14.0`):**
-     - Target Delta: `0.65` (Tight ITM sniper)
-     - Max trades: `1` trade per day | Max hold: `35` minutes | Stop: `7.5%` | Target: `14.5%`
-     - Breakeven lock: `+4.5% -> +2.5%` | Trailing: `+6.5% / 2.8%`
-     - Early Stall Guard (`EARLY_STALL_EXIT` cuts stagnant trades after 8–11 minutes).
-   - **Normal / High-VIX Regime (`VIX >= 14.0`):**
-     - Target Delta: `0.60` (Delta band `0.40 - 0.65`)
-     - Max trades: `4` trades per day | Max lots: `2` (50k) / `4` (100k)
-     - Initial Stop Loss: `-10.0%` | Profit Target: `+32.0%`
-     - Trailing Activation: `+13.0%` with `5.0%` trail distance.
+Create `STOP` in the run folder or press Ctrl+C to request exit. Account stops and the 15:15 IST cutoff trigger process-managed exits. A gap, broker outage, or unavailable bid can delay the fill beyond a stop or floor. The optional `native_risk_exit` uses the broker's market exit for a single intact, same-day entry tag. It defaults off. The standard exit submits verified, spread-protected limits. [Tag-scoped broker exit](https://upstox.com/developer/api-documentation/exit-all-positions/)
 
-2. **Asymmetric 4-Tier Step-Trailing Ladder:**
-   As option premium expands into profit, the stop loss ratchets automatically to lock gains:
-   - **Level 1 (`+8.5%` gain):** Stop locks at **`+3.5%`**
-   - **Level 2 (`+15.0%` gain):** Stop locks at **`+9.0%`**
-   - **Level 3 (`+22.0%` gain):** Stop locks at **`+15.0%`**
-   - **Level 4 (`+28.0%` gain):** Stop locks at **`+21.5%`**
+## Signals, regimes and account risk
 
-3. **Active Setups:**
-   - **`1M_MOMENTUM`:** Fast multi-timeframe directional momentum breakout.
-   - **`FAST_TICK_BREAKOUT`:** Rapid tick velocity thrust confirming spot volume.
-   - **`MORNING_TWAP_BRK`:** Morning TWAP band breakout (`09:42 – 11:50 IST`).
-   - **`G_FLAG_BRK`:** Bull/Bear flag continuation breakout (`Jakeschincariol/day-trader-skill`).
+The 1-minute votes, tick thrust, morning TWAP breakout and flag pattern use the existing setup thresholds. A primary proposal that fails its signal gates releases the morning and flag checks. Coverage, freshness, VIX and event vetoes apply throughout. The rolling 15–25 minute delta-breadth rescue still uses 56% directional agreement and a minimum of 45 valid names. The tick breakout checks the same contract after confirmation and aborts above a 2% ask increase or 0.06% directional spot extension. Its stop and breakeven trigger are capped at 8% and 5%.
 
-4. **Risk Shields:**
-   - `lunch_shield_enabled: true` (`12:15 – 13:05 IST` choppy-tape gate).
-   - `loss_streak_single_lot: true` (Cuts lot size to 1 lot after any loss).
-   - `capital_floor: ₹30,000` + `safety_buffer: ₹2,000` (Hard stop halt).
+| Entry regime | ₹50,000 profile |
+| --- | --- |
+| Ultra-low, 9 ≤ VIX < 10.5 | One ITM scalp, efficiency ≥0.35 with aligned breadth, delta 0.72, stop 6.5%, target 12%. |
+| Low, 10.5 ≤ VIX < 14 | One lot, delta 0.65, stop 7.5%, target 14.5%, maximum hold 35 minutes. |
+| Normal, 14 ≤ VIX ≤ 20.5 | Up to two lots, delta 0.60, base target 32%. Aligned trend with efficiency ≥0.45 and EMA separation ≥0.60 ATR expands the target to 68%. Additional peak/lock levels are 35/27%, 45/36%, and 60/49%. |
+| Chop | Efficiency <0.25 and ≥4 minute-close crossings of VWAP or EMA within 20 bars. The primary trend-efficiency gate becomes 0.12. One lot, target 16%, breakeven at 4.8%, 30-minute cooldown after a stop. |
+| Spike | VIX >20.5 or the last three completed intraday 5-minute true ranges average >1.8× the preceding 14. One lot, 14% base stop. The planned rupee loss must fit both ₹2,500 and the otherwise feasible position's stop risk. |
 
----
+A volatility spike has priority across VIX bands. Ultra-low VIX keeps its ITM and conviction requirements, including on an ATR spike. Within low VIX, chop or spike inherits the low-VIX day and holding limits. Cross counts use the available current-session bars, up to 180 minutes. They use EMA alone when index bars have no volume. The entry profile stays with the position. On the contract's expiry date, from 11:30 IST delta moves to 0.68, holding time is capped at 25 minutes and entries end at 13:30. The ladder tightens again at 13:00.
 
-## 📈 Verified Performance Track Record
+The original peak-to-lock ladder and both 8- and 11-minute stall exits are preserved. The ₹50,000 account floor is ₹30,000 plus a ₹2,000 buffer. The day loss cap is ₹4,000 and scales downward on smaller equity. Realized profit of ₹1,500, scaled to day-start equity, activates a floor of 70% of peak marked daily profit. Further entries require aligned breadth, efficiency ≥0.35, one-lot sizing and enough profit above the floor to cover planned loss. The active position trails at 1.8%. Touching the floor halts entries for the day and requests liquidation. `daily_profit_lock` is used only when the trailing floor is disabled.
+
+## Replay
+
+```bash
+python3 winner_51_bot.py replay --input /path/to/snapshots.jsonl.gz --folder /tmp/fast-replay
+```
+
+Use a fresh folder for each replay. Strict mode requires reconciliation when a dataset carries an open position into the next session. For a truncated research tape, `--close-at-tape-end` closes at each session's last fresh executable bid and labels that exit `REPLAY_TAPE_END`. Synthetic comparisons must disclose these trades. With both native runs saved, generate the full comparison and five-session archive evidence with the comparison CLI.
+
+```bash
+python3 compare_replay.py --before /tmp/baseline-run --after /tmp/adaptive-run \
+  --tape /path/to/snapshots.jsonl.gz --out scorecard.json
+```
+
+## Archived results from the original configurations
 
 | Session / Period | Wallet | Trades (`W/L`, `WR%`) | Profit Factor | Net P&L (`Ret%`) | Outcome |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -114,6 +90,10 @@ winner of 51/  (also symlinked as "winner 51")
 ├── Run_Bot.bat                   # Windows launcher script
 ├── test_bot.py                   # Unit test and self-test verification suite
 ├── fast_practice.py              # Champion execution engine & FastUpstox adapter
+├── adaptive.py                   # Causal regime metrics and configuration
+├── streaming.py                  # Upstox market and portfolio streams
+├── live_broker.py                # Verified broker orders and account reconciliation
+├── compare_replay.py             # Before/after scorecard and archive evidence
 ├── core.py                       # Standalone core trading primitives & math
 ├── market.py                     # Market data and breadth calculation helpers
 ├── strategies.py                 # Technical indicator calculations

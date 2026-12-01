@@ -16,6 +16,12 @@ venv/
 
 # Live run outputs & locks
 live_session_run/
+adaptive_practice_session/
+live_order_session/
+live_state.json
+live_intent.json
+live_account.json
+live_execution.jsonl
 run_session/
 scratch_unit_test/
 RUNNING.lock

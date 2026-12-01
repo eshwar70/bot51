@@ -13,10 +13,10 @@
   "loss_streak_single_lot": true,
   "loss_streak_lot_cap": 1,
   "g_flag_enabled": true,
-  "target_delta": 0.60,
+  "target_delta": 0.6,
   "max_trades_day": 4,
   "max_loss_streak": 2,
-  "stop_fraction": 0.10,
+  "stop_fraction": 0.1,
   "target_fraction": 0.32,
   "breakeven_activation_fraction": 0.065,
   "breakeven_lock_fraction": 0.028,
@@ -27,9 +27,9 @@
   "max_spread_fraction": 0.02,
   "min_oi": 10000,
   "min_volume": 10000,
-  "delta_min": 0.40,
+  "delta_min": 0.4,
   "delta_max": 0.65,
-  "max_theta_fraction": 0.20,
+  "max_theta_fraction": 0.2,
   "max_gamma_move": 0.35,
   "max_iv": 45.0,
   "min_iv": 5.0,
@@ -47,7 +47,7 @@
   "vix_min": 14.0,
   "vix_max": 35.0,
   "trend_efficiency_min": 0.25,
-  "ema_sep_atr_min": 0.40,
+  "ema_sep_atr_min": 0.4,
   "morning_brk_enabled": true,
   "morning_brk_only_when_no_setup": true,
   "morning_brk_start": "09:42",
@@ -57,7 +57,7 @@
   "lunch_shield_enabled": true,
   "lunch_shield_start": "12:15",
   "lunch_shield_end": "13:05",
-  "lunch_shield_eff_min": 0.40,
+  "lunch_shield_eff_min": 0.4,
   "early_stall_exit": false,
   "early_stall_max_vix": 14.0,
   "stall_minutes": 11.0,
@@ -82,7 +82,7 @@
   "max_premium_loss_fraction": 0.45,
   "low_vix_regime": {
     "enabled": true,
-    "vix_min": 10.0,
+    "vix_min": 10.5,
     "max_lots": 1,
     "target_delta": 0.65,
     "delta_max": 0.75,
@@ -107,5 +107,101 @@
     ]
   },
   "blackout_dates": [],
-  "event_windows": []
+  "event_windows": [],
+  "max_tick_chase_fraction": 0.02,
+  "max_tick_spot_chase_fraction": 0.0006,
+  "adaptive_routing": {
+    "spike_above_vix": 20.5,
+    "max_entry_vix": null,
+    "spike_atr_ratio": 1.8,
+    "atr_recent_bars": 3,
+    "atr_baseline_bars": 14,
+    "cross_ema_period": 21,
+    "cross_lookback_bars": 20,
+    "chop_min_crosses": 4,
+    "chop_below_efficiency": 0.25,
+    "chop_cooldown_minutes": 30,
+    "strong_efficiency": 0.45,
+    "strong_separation": 0.6,
+    "expanded_target_fraction": 0.68,
+    "extended_steps": [
+      [0.35, 0.27],
+      [0.45, 0.36],
+      [0.6, 0.49]
+    ],
+    "ultra_low": {
+      "vix_min": 9.0,
+      "trend_efficiency_min": 0.35,
+      "target_delta": 0.72,
+      "delta_max": 0.8,
+      "max_lots": 1,
+      "max_trades_day": 1,
+      "stop_fraction": 0.065,
+      "target_fraction": 0.12,
+      "early_stall_exit": true
+    },
+    "chop": {
+      "max_lots": 1,
+      "target_fraction": 0.16,
+      "breakeven_activation_fraction": 0.048,
+      "trend_efficiency_min": 0.12
+    },
+    "spike": {
+      "max_lots": 1,
+      "stop_fraction": 0.14,
+      "planned_risk": 2500.0
+    },
+    "tick": {
+      "stop_fraction": 0.08,
+      "breakeven_activation_fraction": 0.05
+    },
+    "expiry_overlay": {
+      "enabled": true,
+      "start_clock": "11:30",
+      "tighten_clock": "13:00",
+      "target_delta": 0.68,
+      "max_hold_minutes": 25,
+      "entry_end_clock": "13:30",
+      "step_trail_levels": [
+        [0.085, 0.055],
+        [0.15, 0.115],
+        [0.22, 0.18],
+        [0.28, 0.24],
+        [0.35, 0.31],
+        [0.45, 0.408],
+        [0.6, 0.55]
+      ]
+    }
+  },
+  "profit_floor": {
+    "enabled": true,
+    "activation_inr": 1500.0,
+    "retain_fraction": 0.7,
+    "max_lots": 1,
+    "tight_trail_fraction": 0.018,
+    "conviction_efficiency": 0.35
+  },
+  "streaming": {
+    "enabled": true,
+    "max_age_seconds": 5.0,
+    "reconnect_seconds": 2,
+    "reconnect_attempts": 100,
+    "auth_timeout_seconds": 8,
+    "ping_interval_seconds": 30,
+    "ping_timeout_seconds": 10
+  },
+  "execution": {
+    "live_enabled": true,
+    "validity": "IOC",
+    "auto_slice": true,
+    "native_risk_exit": false,
+    "freeze_quantity": 1755,
+    "max_lots_per_slice": 27,
+    "limit_buffer_fraction": 0.001,
+    "http_timeout_seconds": 8,
+    "status_poll_seconds": 0.4,
+    "status_timeout_seconds": 6,
+    "reconcile_seconds": 30,
+    "algo_name": ""
+  }
 }

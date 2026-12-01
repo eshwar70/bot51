@@ -1,3 +1,2 @@
-# Winner of 51 (A19 [g] — Chennai_WideRunner_32 [g])
-# Built entirely with Python 3.9+ standard library.
-# No external pip dependencies are required to run the bot or tests.
+# Install for Upstox market / portfolio WebSockets. Replay and REST practice use the standard library.
+upstox-python-sdk==2.31.0

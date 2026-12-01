@@ -31,10 +31,10 @@ def setup_membership(output,csv_path=None):
             with urllib.request.urlopen(CONSTITUENTS_URL,timeout=15) as r:
                 text=r.read().decode('utf-8-sig')
         except Exception:
-            raise Blocked('Constituent download unavailable. Download the official NIFTY 50 constituent CSV locally and use setup --constituents-csv PATH. No bypass attempted.') from None
+            raise Blocked('Constituent download unavailable. Supply the official NIFTY 50 CSV with run --constituents-csv PATH.') from None
     result=parse_constituents(text,datetime.now(IST).isoformat())
     atomic(output,result)
-    return dict(status='CURRENT_MEMBERSHIP_IMPORTED',count=50,file=output,
+    return dict(status='CURRENT_MEMBERSHIP_IMPORTED',count=50,file=str(output),
                 warning='Current membership is not valid for historical replay; retain point-in-time membership in recordings')
 
 

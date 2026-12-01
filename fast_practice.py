@@ -23,6 +23,7 @@ from core import (
     option_ok,
     stamp,
 )
+from adaptive import check_config, effective_profile, profile_name, regime_metrics, strong_trend
 from market import EnrichedUpstox, _previous_close
 from strategies import fresh, rsi
 
@@ -97,6 +98,12 @@ FAST_DEFAULTS = {
     "step_trail_levels": [],
     "event_windows": [],
     "low_vix_regime": None,
+    "adaptive_routing": None,
+    "max_tick_chase_fraction": None,
+    "max_tick_spot_chase_fraction": None,
+    "profit_floor": None,
+    "streaming": None,
+    "execution": None,
 }
 
 
@@ -208,13 +215,15 @@ def load_fast_config(path: str | Path | None = None) -> dict:
             raise Blocked("Unknown low_vix_regime keys: " + str(sorted(unknown_lv)))
         merged = {**c, **{k: v for k, v in lv.items() if k != "enabled"}, "low_vix_regime": None}
         _validate_fast_flat(merged)
-    return c
+    check_config(c, _validate_fast_flat)
+    # An omitted optional section must preserve pre-upgrade wallet fingerprints.
+    return {k: v for k, v in c.items() if v is not None or k == "low_vix_regime"}
 
 
 class FastUpstox(EnrichedUpstox):
     """Rate-budgeted 1-minute candle + real-time spot/option tick adapter. Read-only GETs only."""
 
-    def __init__(self, membership_path: str | Path, futures_key: str | None = None):
+    def __init__(self, membership_path: str | Path, futures_key: str | None = None, config=None, stream=None):
         super().__init__(membership_path, futures_key=futures_key)
         self.extra_quote_keys = [INDEX] + self.extra_quote_keys
         self._contracts_day: str | None = None
@@ -224,6 +233,8 @@ class FastUpstox(EnrichedUpstox):
         self._chain_cache: tuple[float, list] | None = None
         self._bars_cache: tuple[float, list] | None = None
         self.live_ticks: list[dict] = []
+        self.config = config or {}
+        self.stream = stream
 
     def candles_1m(self, start: str | None = None, end: str | None = None) -> list[dict]:
         key = urllib.parse.quote(INDEX, safe="")
@@ -253,15 +264,18 @@ class FastUpstox(EnrichedUpstox):
         day_s = today.isoformat()
         if self._contracts_day != day_s or not self._expiry:
             contracts = self.get("/v2/option/contract", {"instrument_key": INDEX})
+            expiry_overlay = (self.config.get("adaptive_routing") or {}).get("expiry_overlay", {})
             expiries = sorted(
                 {
                     x["expiry"]
                     for x in contracts
                     if 2 <= (date.fromisoformat(x["expiry"]) - today).days <= 14
+                    or (expiry_overlay.get("enabled") and x["expiry"] == day_s)
                 }
             )
             if not expiries:
-                raise Blocked("No suitable expiry 2-14 calendar days away")
+                raise Blocked("No eligible Nifty option expiry in the contract feed")
+            self._chain_cache = None
             self._expiry = expiries[0]
             self._meta = {x["instrument_key"]: x for x in contracts if x["expiry"] == self._expiry}
             self._contracts_day = day_s
@@ -333,6 +347,9 @@ class FastUpstox(EnrichedUpstox):
                         expiry=expiry,
                         strike=strike,
                         lot=meta[key]["lot_size"],
+                        tick_size=finite(meta[key]["tick_size"]) / 100 if meta[key].get("tick_size") else None,
+                        freeze_quantity=meta[key].get("freeze_quantity"),
+                        underlying=meta[key].get("underlying_key"),
                         bid=md.get("bid_price"),
                         ask=md.get("ask_price"),
                         bid_qty=md.get("bid_qty"),
@@ -344,21 +361,21 @@ class FastUpstox(EnrichedUpstox):
                 )
 
         keys = list(dict.fromkeys([o["key"] for o in options] + list(self.extra_quote_keys)))
-        quotes = {}
-        for offset in range(0, len(keys), 400):
-            quotes.update(
-                self.get(
-                    "/v2/market-quote/quotes",
-                    {"instrument_key": ",".join(keys[offset : offset + 400])},
-                )
-            )
-        self.last_quotes = quotes
-        bykey = {q["instrument_token"]: q for q in quotes.values()}
+        streamed, stream_ticks = {}, []
+        if self.stream:
+            self.stream.subscribe(keys)
+            streamed, stream_ticks = self.stream.read(keys, datetime.now(IST))
+        missing = [k for k in keys if k not in streamed]
+        bykey = dict(streamed)
+        for offset in range(0, len(missing), 400):
+            batch = self.get("/v2/market-quote/quotes", {"instrument_key": ",".join(missing[offset:offset+400])})
+            bykey.update((q["instrument_token"], q) for q in batch.values())
+        self.last_quotes = bykey
         for o in options:
             q = bykey.get(o["key"], {})
-            o["quote_time"] = q.get("timestamp")
             depth = q.get("depth", {})
             buy, sell = depth.get("buy", []), depth.get("sell", [])
+            o["quote_time"] = q.get("timestamp") if buy and sell else None
             if buy and sell:
                 o.update(
                     bid=buy[0]["price"],
@@ -385,9 +402,13 @@ class FastUpstox(EnrichedUpstox):
         spot_q = bykey.get(INDEX, {})
         spot_ltp = spot_q.get("last_price")
         spot_ts = spot_q.get("timestamp")
-        if spot_ltp is not None and spot_ts and (not self.live_ticks or spot_ts != self.live_ticks[-1]["timestamp"]):
-            self.live_ticks.append(dict(timestamp=spot_ts, ltp=float(spot_ltp)))
-            self.live_ticks = self.live_ticks[-120:]
+        incoming = stream_ticks or ([dict(timestamp=spot_ts, ltp=float(spot_ltp))]
+                                   if spot_ltp is not None and spot_ts else [])
+        for tick in incoming:
+            if not self.live_ticks or stamp(tick["timestamp"]) > stamp(self.live_ticks[-1]["timestamp"]):
+                self.live_ticks.append(tick)
+        cutoff = begin - timedelta(seconds=2 * self.config.get("tick_window_seconds", FAST_DEFAULTS["tick_window_seconds"]))
+        self.live_ticks = [t for t in self.live_ticks if stamp(t["timestamp"]) >= cutoff]
 
         vix_q = bykey.get("NSE_INDEX|India VIX", {})
         end = datetime.now(IST)
@@ -395,6 +416,7 @@ class FastUpstox(EnrichedUpstox):
             timestamp=end.isoformat(),
             collected_from=begin.isoformat(),
             source="upstox-fast-1m-v02",
+            quote_transport="rest" if not streamed else ("hybrid" if missing else "websocket"),
             market_status=status,
             underlying=INDEX,
             bar_minutes=1,
@@ -406,7 +428,7 @@ class FastUpstox(EnrichedUpstox):
                 high=spot_q.get("ohlc", {}).get("high"),
                 low=spot_q.get("ohlc", {}).get("low"),
             ),
-            ticks=list(self.live_ticks[-30:]),
+            ticks=list(self.live_ticks),
             options=options,
             breadth=dict(
                 timestamp=end.isoformat(),
@@ -584,6 +606,7 @@ def evaluate_fast(
     s: dict,
     c: dict,
     breadth_history: deque[tuple[datetime, dict[str, float]]] | None = None,
+    metrics: dict | None = None,
 ) -> dict:
     now = stamp(s["timestamp"])
     skew = float(c.get("quote_clock_skew_seconds", 2.0))
@@ -659,49 +682,11 @@ def evaluate_fast(
     ups_1m = sum(1 for v in sig_map.values() if v == 1)
     downs_1m = sum(1 for v in sig_map.values() if v == -1)
 
-    # Causal 5-minute MTF aggregation strictly from completed 5-minute buckets inside s["bars"]
-    grouped_5m: dict[tuple[str, int], list[dict]] = {}
-    for b in bars:
-        bt = stamp(b["timestamp"])
-        bk = (bt.date().isoformat(), (bt.hour * 60 + bt.minute) // 5)
-        grouped_5m.setdefault(bk, []).append(b)
-    bars_5m = [
-        dict(
-            open=finite(bs[0]["open"]),
-            high=max(finite(x["high"]) for x in bs),
-            low=min(finite(x["low"]) for x in bs),
-            close=finite(bs[-1]["close"]),
-        )
-        for bk in sorted(grouped_5m)
-        for bs in (grouped_5m[bk],)
-        if len(bs) == 5
-    ]
-    trend_5m = 0
-    trend_5m_fast = 0
-    ema9_5m = price
-    ema21_5m = price
-    eff_5m = 0.0
-    esep_5m = 0.0
-    esep_5m_fast = 0.0
-    if len(bars_5m) >= 10:
-        closes_5m = [x["close"] for x in bars_5m]
-        ema5_5m = ema(closes_5m, 5)
-        ema9_5m = ema(closes_5m, min(9, len(closes_5m)))
-        ema13_5m = ema(closes_5m, min(13, len(closes_5m)))
-        ema21_5m = ema(closes_5m, min(21, len(closes_5m)))
-        trend_5m = 1 if closes_5m[-1] > ema9_5m > ema21_5m else -1 if closes_5m[-1] < ema9_5m < ema21_5m else 0
-        trend_5m_fast = 1 if closes_5m[-1] > ema5_5m > ema13_5m else -1 if closes_5m[-1] < ema5_5m < ema13_5m else 0
-        eff_win = min(12, len(closes_5m) - 1)
-        net_move = abs(closes_5m[-1] - closes_5m[-1 - eff_win])
-        path_sum = sum(abs(y - x) for x, y in zip(closes_5m[-1 - eff_win : -1], closes_5m[-eff_win:]))
-        eff_5m = net_move / path_sum if path_sum > 1e-9 else 0.0
-        trs_5m = [
-            max(x["high"] - x["low"], abs(x["high"] - p["close"]), abs(x["low"] - p["close"]))
-            for p, x in zip(bars_5m[:-1], bars_5m[1:])
-        ][-14:]
-        atr_5m = sum(trs_5m) / len(trs_5m) if trs_5m else 0.0
-        esep_5m = abs(ema9_5m - ema21_5m) / atr_5m if atr_5m > 0 else 0.0
-        esep_5m_fast = abs(ema5_5m - ema13_5m) / atr_5m if atr_5m > 0 else 0.0
+    metrics = metrics or regime_metrics(bars, c.get("adaptive_routing"))
+    n5 = metrics["count"]
+    trend_5m, trend_5m_fast = metrics["trend"], metrics["fast_trend"]
+    ema9_5m, ema21_5m = metrics["ema9"], metrics["ema21"]
+    eff_5m, esep_5m, esep_5m_fast = metrics["efficiency"], metrics["separation"], metrics["fast_separation"]
 
     # Causal 15-minute higher-timeframe bias strictly from completed 15m buckets inside s["bars"]
     grouped_15m: dict[tuple[str, int], list[dict]] = {}
@@ -750,8 +735,12 @@ def evaluate_fast(
     vix = s.get("vix", {})
     if not _fast_fresh(vix.get("timestamp"), now, c["quote_max_age_seconds"], skew):
         vetoes.append("VIX_MISSING_OR_STALE")
-    elif not c["vix_min"] <= finite(vix["value"]) <= c["vix_max"]:
-        vetoes.append("VIX_OUTSIDE_LIMITS")
+    else:
+        r = c.get("adaptive_routing")
+        lo = r["ultra_low"]["vix_min"] if r else c["vix_min"]
+        hi = r["max_entry_vix"] if r else c["vix_max"]
+        if vix.get("value") is None or finite(vix["value"]) < lo or (hi is not None and finite(vix["value"]) > hi):
+            vetoes.append("VIX_OUTSIDE_LIMITS")
     for event in c["event_windows"]:
         if stamp(event["start"]) <= now <= stamp(event["end"]):
             vetoes.append("EVENT_BLACKOUT:" + event["label"])
@@ -779,7 +768,7 @@ def evaluate_fast(
     if not proposed:
         vetoes.append("NO_FAST_SETUP")
     else:
-        if len(bars_5m) < 10:
+        if n5 < 10:
             vetoes.append("INSUFFICIENT_5M_BARS")
         else:
             if trend_5m != proposed:
@@ -804,15 +793,31 @@ def evaluate_fast(
         elif proposed == -1 and rsi_now < c["rsi_oversold"]:
             vetoes.append("RSI_OVERSOLD")
 
+    def final_gates(direction, effective_breadth):
+        if not direction:
+            return []
+        clock = now.strftime("%H:%M")
+        if c.get("lunch_shield_enabled") and c["lunch_shield_start"] <= clock <= c["lunch_shield_end"]:
+            shield_br = delta_breadth_dir if delta_breadth_dir == direction else breadth_dir
+            if eff_5m < c["lunch_shield_eff_min"] or shield_br != direction:
+                return ["LUNCH_CHOP_SHIELD"]
+        conviction = c.get("_conviction_min")
+        if conviction is not None and (eff_5m < conviction or effective_breadth != direction):
+            return ["HIGH_CONVICTION_REQUIRED"]
+        return []
+
+    if not vetoes:
+        vetoes.extend(final_gates(proposed, eff_breadth_dir))
+    primary_setup, primary_vetoes = mode_tag, list(vetoes)
+
     # Setup C: Morning TWAP + 20m Breakout (09:45-11:45) catches early institutional trends
     # before slow 5m EMA21 crosses, verified by fast 5m EMA(5,13), 15m non-opposition, 15m delta breadth & PCR.
     if (
         vetoes
         and not hard_vetoes
-        and (not c.get("morning_brk_only_when_no_setup") or proposed == 0)
         and c.get("morning_brk_enabled", True)
         and c.get("morning_brk_start", "09:45") <= now.strftime("%H:%M") < c.get("morning_brk_end", "11:45")
-        and len(bars_5m) >= 10
+        and n5 >= 10
         and eff_5m >= c.get("morning_brk_eff_min", 0.36)
         and esep_5m_fast >= c.get("morning_brk_esep_min", 0.25)
     ):
@@ -842,16 +847,16 @@ def evaluate_fast(
         if brk_dir:
             proposed = brk_dir
             mode_tag = "MORNING_TWAP_BRK"
-            vetoes = []
+            vetoes = final_gates(brk_dir, brk_dir)
             eff_breadth_dir = brk_dir
 
     # Setup D ([g] Jakeschincariol/day-trader-skill): Bull/Bear Flag Continuation
     if (
         c.get("g_flag_enabled")
         and not hard_vetoes
-        and proposed == 0
+        and vetoes
         and len(bars) >= 25
-        and len(bars_5m) >= 10
+        and n5 >= 10
     ):
         imp = (closes[-6] - closes[-16]) / max(1.0, closes[-16])
         cons_rng = (max(closes[-6:-1]) - min(closes[-6:-1])) / max(1.0, closes[-6])
@@ -869,18 +874,8 @@ def evaluate_fast(
         ):
             proposed = flag_dir
             mode_tag = "G_FLAG_BRK"
-            vetoes = []
+            vetoes = final_gates(flag_dir, eff_br_g)
             eff_breadth_dir = eff_br_g
-
-    if (
-        not vetoes
-        and proposed
-        and c.get("lunch_shield_enabled")
-        and c["lunch_shield_start"] <= now.strftime("%H:%M") <= c["lunch_shield_end"]
-    ):
-        shield_br = delta_breadth_dir if delta_breadth_dir == proposed else breadth_dir
-        if not (eff_5m >= float(c.get("lunch_shield_eff_min", 0.40)) and shield_br == proposed):
-            vetoes.append("LUNCH_CHOP_SHIELD")
 
     if delta_breadth_detail:
         breadth_detail = f"{breadth_detail}; {delta_breadth_detail}"
@@ -889,9 +884,13 @@ def evaluate_fast(
         direction=0 if vetoes else proposed,
         proposed_direction=proposed,
         setup_type=mode_tag,
-        regime="mtf_5m_1m_tick",
+        regime=c.get("_regime", "mtf_5m_1m_tick"),
+        primary_setup=primary_setup,
+        primary_vetoes=primary_vetoes,
         features=dict(
             spot_live=ref_spot,
+            atr_ratio=round(metrics["atr_ratio"], 4),
+            intraday_crosses=metrics["crosses"],
             bar_close_1m=price,
             ema9=round(ema9, 2),
             ema21=round(ema21, 2),
@@ -914,7 +913,7 @@ def evaluate_fast(
             options_positioning=pcr_dir,
         ),
         evidence_details=dict(
-            mtf_5m=f"trend5={trend_5m}, eff5={eff_5m:.3f}, esep5={esep_5m:.3f} ({len(bars_5m)}x5m)",
+            mtf_5m=f"trend5={trend_5m}, eff5={eff_5m:.3f}, esep5={esep_5m:.3f} ({n5}x5m)",
             breadth=breadth_detail,
             options_positioning=pcr_detail,
             tick_window=f"delta={tick_delta:+.2f}pts over {len(ticks)} ticks",
@@ -928,10 +927,15 @@ _DEFAULT_EVALUATE_FAST = evaluate_fast
 
 
 class QuickPracticeEngine(PaperEngine):
-    """High-responsiveness 1m + multi-second PRACTICE paper engine."""
+    """Shared tick and minute decision engine for paper fills or verified broker fills."""
 
-    def __init__(self, c: dict, folder: str | Path):
-        super().__init__(c, folder)
+    def __init__(self, c: dict, folder: str | Path, broker=None):
+        self.broker = broker
+        self.live = broker is not None
+        other = "practice_state.json" if self.live else "live_state.json"
+        if (Path(folder) / other).exists():
+            raise Blocked("Live and practice wallets require separate run directories")
+        super().__init__(c, folder, "live_state.json" if self.live else "practice_state.json")
         for key, val in dict(
             daily={},
             capital_halted=False,
@@ -942,29 +946,76 @@ class QuickPracticeEngine(PaperEngine):
             last_decision=None,
             gap_warnings=0,
             sample_last_time=None,
+            daily_profit_peak=0.0,
+            daily_floor_active=False,
+            daily_floor_halted=False,
+            daily_floor=0.0,
+            daily_loss_halted=False,
         ).items():
             self.s.setdefault(key, val)
         self._staging = False
         self._events: list = []
         self._breadth_history: deque[tuple[datetime, dict[str, float]]] = deque(maxlen=40)
+        self._metric_key, self._metrics = None, None
         self._base_c = copy.deepcopy(c)
         lv = c.get("low_vix_regime")
         if isinstance(lv, dict) and lv.get("enabled"):
-            self._low_vix_c = {**self._base_c, **{k: v for k, v in lv.items() if k != "enabled"}, "low_vix_regime": None}
+            self._low_vix_c = {
+                **self._base_c,
+                **{k: v for k, v in lv.items() if k != "enabled"},
+                "low_vix_regime": None,
+            }
         else:
             self._low_vix_c = None
 
-    def _select_regime_config(self, snap: dict) -> dict:
-        p = self.s.get("position")
-        if p:
-            if p.get("regime_profile") == "low_vix" and self._low_vix_c is not None:
-                return self._low_vix_c
-            return self._base_c
-        if self._low_vix_c is not None:
-            vix_val = finite((snap.get("vix") or {}).get("value"))
-            if vix_val < float(self._base_c["vix_min"]):
-                return self._low_vix_c
-        return self._base_c
+    def _bar_metrics(self, bars):
+        key = tuple((b["timestamp"], b["high"], b["low"], b["close"], b.get("volume")) for b in bars)
+        if key != self._metric_key:
+            self._metrics = regime_metrics(bars, self._base_c.get("adaptive_routing"))
+            self._metric_key = key
+        return self._metrics
+
+    def _select_regime_config(self, snap, now, metrics):
+        base, pos = self._base_c, self.s.get("position")
+        r = base.get("adaptive_routing")
+        vix = (snap.get("vix") or {}).get("value")
+        value = finite(vix) if vix is not None else 0.0
+        if not r:
+            low = self._low_vix_c and (
+                pos.get("regime_profile") == "low_vix" if pos else value < base["vix_min"]
+            )
+            return {**(self._low_vix_c if low else base), "_regime": "low_vix" if low else "normal"}
+        name = pos.get("regime_profile", "normal") if pos else profile_name(base, value, metrics)
+        today = now.date().isoformat()
+        expiry = (
+            pos.get("expiry")
+            if pos
+            else next((o["expiry"] for o in snap["options"] if o.get("expiry") == today), None)
+        )
+        entry_vix = pos.get("entry_vix", value) if pos else value
+        setup = (pos or {}).get("setup")
+        if pos and pos.get("tick_risk"):
+            setup = "FAST_TICK_BREAKOUT"
+        profile = effective_profile(base, name, metrics, expiry, now, setup, entry_vix)
+        profile["_low_risk_reference"] = entry_vix < base["vix_min"]
+        profile["_ultra_risk_reference"] = entry_vix < base["low_vix_regime"]["vix_min"]
+        profile["_spot_fresh"] = _fast_fresh(
+            (snap.get("spot_live") or {}).get("timestamp"),
+            now,
+            base["quote_max_age_seconds"],
+            base["quote_clock_skew_seconds"],
+        )
+        profile["_spot"] = (snap.get("spot_live") or {}).get("ltp") or snap["bars"][-1]["close"]
+        profile["_regime"] = name
+        profile["_expiry_today"] = expiry == today and r["expiry_overlay"]["enabled"]
+        if name == "ultra_low" or profile["_ultra_risk_reference"]:
+            profile["_conviction_min"] = r["ultra_low"]["trend_efficiency_min"]
+        return profile
+
+    def _apply_tick_risk(self, setup):
+        if self.c.get("adaptive_routing") and setup == "FAST_TICK_BREAKOUT":
+            for key, value in self.c["adaptive_routing"]["tick"].items():
+                self.c[key] = min(self.c[key], value)
 
     def save(self):
         if not self._staging:
@@ -976,6 +1027,31 @@ class QuickPracticeEngine(PaperEngine):
         else:
             super().log(kind, now, **data)
 
+    def _entry_option_ok(self, option, now):
+        if self.c.get("_regime") == "ultra_low" or self.c.get("_ultra_risk_reference"):
+            strike, spot = finite(option["strike"]), finite(self.c["_spot"])
+            if (option["kind"] == "CE" and strike >= spot) or (option["kind"] == "PE" and strike <= spot):
+                return False
+        if self.c.get("_expiry_today") and option.get("expiry") != now.date().isoformat():
+            return False
+        return _fast_option_ok(option, now, self.c)
+
+    def _chased(self, pending, option, report):
+        c = self.c
+        if not c.get("max_tick_chase_fraction") or "FAST_TICK_BREAKOUT" not in (
+            pending.get("setup"),
+            report["setup_type"],
+        ):
+            return False
+        if not c.get("_spot_fresh", True) or not pending.get("ask") or not pending.get("spot"):
+            return True
+        premium_limit = pending["ask"] * (1 + c["max_tick_chase_fraction"])
+        spot_move = pending["direction"] * (report["features"]["spot_live"] - pending["spot"])
+        return (
+            finite(option["ask"]) > premium_limit
+            or spot_move > pending["spot"] * c["max_tick_spot_chase_fraction"]
+        )
+
     def effective_risk_limits(self) -> tuple[float, float, float]:
         """Scale risk caps proportionally to wallet equity when dynamic_risk_scaling is enabled."""
         c, s = self.c, self.s
@@ -986,9 +1062,28 @@ class QuickPracticeEngine(PaperEngine):
         day_scale = max(0.0, float(s["day_start"])) / init_w
         return (
             float(c["planned_risk"]) * cash_scale,
-            float(c["daily_loss_limit"]) * day_scale,
+            float(c["daily_loss_limit"]) * (min(1.0, day_scale) if c.get("adaptive_routing") else day_scale),
             float(c["daily_profit_lock"]) * day_scale,
         )
+
+    def _track_daily_floor(self, equity):
+        s, c = self.s, self.c
+        floor = c.get("profit_floor")
+        if not floor or not floor["enabled"]:
+            return
+        net = equity - s["day_start"]
+        s["daily_profit_peak"] = max(s["daily_profit_peak"], net)
+        p = s["position"]
+        realized = s["cash"] - s["day_start"]
+        if p:
+            realized += p["quantity"] * p["entry"] + p.get("remaining_entry_fees", c["fee_per_side"])
+        if realized >= floor["activation_inr"] * s["day_start"] / c["initial_wallet"]:
+            s["daily_floor_active"] = True
+        if s["daily_floor_active"]:
+            s["daily_floor"] = max(s["daily_floor"], floor["retain_fraction"] * s["daily_profit_peak"])
+            if net <= s["daily_floor"]:
+                s["daily_floor_halted"] = True
+                s["pending"] = None
 
     def budget(self, option):
         c, s = self.c, self.s
@@ -1010,33 +1105,281 @@ class QuickPracticeEngine(PaperEngine):
         )
         risk_budget = min(eff_planned_risk, daily_loss_remaining)
 
+        if s.get("daily_floor_active"):
+            risk_budget = min(risk_budget, s["cash"] - s["day_start"] - s["daily_floor"])
         lots_by_cash = math.floor((max_deployable - fees) / (entry * lot)) if max_deployable > fees else 0
         lots_by_risk = math.floor((risk_budget - fees) / (per_unit_risk * lot)) if risk_budget > fees else 0
         cap_lots = int(c["max_lots"])
+        if s.get("daily_floor_active"):
+            cap_lots = min(cap_lots, c["profit_floor"]["max_lots"])
         if c.get("loss_streak_single_lot") and s.get("loss_streak", 0) >= 1:
             cap_lots = min(cap_lots, int(c.get("loss_streak_lot_cap", 1)))
+        if c.get("_regime") == "spike":
+            base = self._low_vix_c if c["_low_risk_reference"] else self._base_c
+            if c.get("_ultra_risk_reference"):
+                base = {**base, **c["adaptive_routing"]["ultra_low"]}
+            base_unit = max(
+                0.05, entry - max(0.05, entry * (1 - base["stop_fraction"]) * (1 - c["slippage_fraction"]))
+            )
+            base_cap = (
+                min(base["max_lots"], base["loss_streak_lot_cap"])
+                if s["loss_streak"] and base["loss_streak_single_lot"]
+                else base["max_lots"]
+            )
+            base_lots = max(
+                0, min(base_cap, lots_by_cash, math.floor((risk_budget - fees) / (base_unit * lot)))
+            )
+            lots_by_risk = min(
+                lots_by_risk,
+                math.floor((base_unit * base_lots + 1e-9) / per_unit_risk),
+                math.floor((c["planned_risk"] - fees) / (per_unit_risk * lot)),
+            )
         lots = max(0, min(cap_lots, lots_by_cash, lots_by_risk))
+        if self.live:
+            freeze = int(option.get("freeze_quantity") or 0)
+            child = (
+                min(
+                    freeze,
+                    self.broker.settings["freeze_quantity"],
+                    self.broker.settings["max_lots_per_slice"] * lot,
+                )
+                // lot
+            )
+            if child <= 0:
+                return 0, entry
+            while lots:
+                child_fees = fees * math.ceil(lots / child)
+                if (
+                    lots * lot * entry + child_fees <= max_deployable
+                    and lots * lot * per_unit_risk + child_fees <= risk_budget
+                ):
+                    break
+                lots -= 1
         return lots * lot, entry
 
-    def close(self, price, now, reason):
-        pos_dir = 1 if (self.s.get("position") or {}).get("kind") == "CE" else -1
-        super().close(price, now, reason)
-        self.s["cooldown_until"] = (now + timedelta(minutes=self.c["cooldown_minutes"])).isoformat()
-        if self.s["trades"] and self.s["trades"][-1]["net_pnl"] < 0:
+    def _post_close(self, pos_dir, now, chop_stop):
+        if chop_stop:
+            self.s["chop_cooldown_until"] = (
+                now + timedelta(minutes=self._base_c["adaptive_routing"]["chop_cooldown_minutes"])
+            ).isoformat()
+        self.s["cooldown_until"] = (now + timedelta(minutes=self._base_c["cooldown_minutes"])).isoformat()
+        if self.s["trades"][-1]["net_pnl"] < 0:
             self.s["last_loss_direction"] = pos_dir
             self.s["direction_cooldown_until"] = (
-                now + timedelta(minutes=self.c["direction_cooldown_minutes"])
+                now + timedelta(minutes=self._base_c["direction_cooldown_minutes"])
             ).isoformat()
+
+    def _record_entry(self, ctx, entry, qty, fees, tags):
+        s = self.s
+        p = dict(
+            ctx["contract"],
+            quantity=qty,
+            original_quantity=qty,
+            entry=entry,
+            entered=ctx["time"],
+            high=entry,
+            stop=entry * (1 - ctx["stop_fraction"]),
+            target=entry * (1 + ctx["target_fraction"]),
+            entry_fees=fees,
+            remaining_entry_fees=fees,
+            entry_tags=tags,
+            max_hold_minutes=ctx.get("max_hold_minutes", self.c["max_hold_minutes"]),
+            regime_profile=ctx["regime"],
+            setup=ctx["setup"],
+            tick_risk=ctx.get("tick_risk", False),
+            entry_vix=ctx["vix"],
+        )
+        s["cash"] -= entry * qty + fees
+        s["position"] = p
+        s["trades_today"] += 1
+        self.log(
+            "LIVE_ENTRY" if self.live else "PAPER_ENTRY",
+            stamp(ctx["time"]),
+            key=p["key"],
+            strike=p["strike"],
+            option_kind=p["kind"],
+            quantity=qty,
+            entry=round(entry, 2),
+            setup=p["setup"],
+            regime=p["regime_profile"],
+            vix=p["entry_vix"],
+        )
+
+    def _enter(self, option, qty, price, now, snap, report, pending):
+        c = self.c
+        contract = {
+            k: option.get(k)
+            for k in ("key", "kind", "strike", "expiry", "lot", "tick_size", "freeze_quantity", "underlying")
+        }
+        ctx = dict(
+            time=now.isoformat(),
+            contract=contract,
+            setup=report["setup_type"],
+            tick_risk="FAST_TICK_BREAKOUT" in (pending.get("setup"), report["setup_type"]),
+            regime=c["_regime"],
+            vix=snap["vix"]["value"],
+            stop_fraction=c["stop_fraction"],
+            target_fraction=c["target_fraction"],
+            buy_ceiling=price,
+            max_hold_minutes=c["max_hold_minutes"],
+            signal_created=pending["created"],
+            entry_end_clock=c["entry_end_clock"],
+        )
+        if c["_regime"] == "normal" and self._metrics and self._metrics["trend"] != report["direction"]:
+            ctx["target_fraction"] = self._base_c["target_fraction"]
+        if self.live:
+            if "FAST_TICK_BREAKOUT" in (pending.get("setup"), report["setup_type"]):
+                ctx["buy_ceiling"] = min(price, pending["ask"] * (1 + c["max_tick_chase_fraction"]))
+            return self._execute_live("BUY", option, qty, ctx)
+        self._record_entry(ctx, price, qty, c["fee_per_side"], [])
+        return True
+
+    def close(self, price, now, reason):
+        p = self.s["position"]
+        pdir = 1 if p["kind"] == "CE" else -1
+        chop_stop = p.get("regime_profile") == "chop" and reason in ("STOP", "BREAKEVEN_STOP", "TRAIL_STOP")
+        if self.live:
+            p["exit_pending_reason"] = reason
+            ctx = dict(time=now.isoformat(), reason=reason, chop_stop=chop_stop)
+            return self._execute_live("SELL", p, p["quantity"], ctx)
+        super().close(price, now, reason)
+        self.s["trades"][-1].update(
+            setup=p.get("setup"),
+            regime=p.get("regime_profile"),
+            entry_vix=p.get("entry_vix"),
+            entry_fees=self.c["fee_per_side"],
+            exit_fees=self.c["fee_per_side"],
+        )
+        self._post_close(pdir, now, chop_stop)
+
+    def _execute_live(self, side, option, qty, ctx):
+        # Persist the wallet *before* the broker's durable write-ahead intent and any external side effect.
+        PaperEngine.save(self)
+        intent = self.broker.execute(side, option, qty, self.s["position"], ctx)
+        self._apply_verified(intent)
+        return bool(intent["filled"])
+
+    def _apply_verified(self, intent):
+        s, qty, price, fees = self.s, intent["filled"], intent["average"], intent["fees"]
+        ctx = dict(intent["context"])
+        if intent.get("fill_time"):
+            ctx["time"] = intent["fill_time"]
+        if s.get("last_live_intent") == intent["id"]:
+            self.broker.acknowledge(intent)
+            return
+        if (s["position"] or {}).get("quantity", 0) != intent["before"]:
+            raise Blocked("Live wallet disagrees with the durable pre-order quantity")
+        if intent["native"] and not qty and intent["parts"]:
+            s["position"]["native_exit_rejected"] = True
+        if qty and intent["side"] == "BUY":
+            self._record_entry(ctx, price, qty, fees, [p["tag"] for p in intent["parts"] if p.get("filled")])
+        elif qty:
+            p = s["position"]
+            p["exit_value"] = p.get("exit_value", 0.0) + price * qty
+            p["exit_fees"] = p.get("exit_fees", 0.0) + fees
+            p["quantity"] -= qty
+            p["remaining_entry_fees"] = p["entry_fees"] * p["quantity"] / p["original_quantity"]
+            s["cash"] += price * qty - fees
+            if not p["quantity"]:
+                charges = p["entry_fees"] + p["exit_fees"]
+                net = p["exit_value"] - p["original_quantity"] * p["entry"] - charges
+                trade = dict(
+                    key=p["key"],
+                    entered=p["entered"],
+                    exited=ctx["time"],
+                    quantity=p["original_quantity"],
+                    entry=p["entry"],
+                    exit=p["exit_value"] / p["original_quantity"],
+                    net_pnl=round(net, 2),
+                    charges=charges,
+                    reason=ctx["reason"],
+                    setup=p["setup"],
+                    regime=p["regime_profile"],
+                    entry_vix=p["entry_vix"],
+                    entry_fees=p["entry_fees"],
+                    exit_fees=p["exit_fees"],
+                )
+                s["trades"].append(trade)
+                s["position"] = None
+                s["loss_streak"] = s["loss_streak"] + 1 if net < 0 else 0
+                self._post_close(1 if p["kind"] == "CE" else -1, stamp(ctx["time"]), ctx["chop_stop"])
+                self.log("LIVE_EXIT", stamp(ctx["time"]), **trade)
+                s["equity"] = s["cash"]
+                self._track_daily_floor(s["cash"])
+        s["last_live_intent"] = intent["id"]
+        PaperEngine.save(self)
+        self.broker.acknowledge(intent)
+
+    def protect_live_on_data_gap(self, now):
+        p = self.s["position"]
+        if not self.live or not p:
+            return
+        bid, _, _, _ = self.broker.quote(p["key"], protect_spread=False)
+        c, s = self.c, self.s
+        equity = s["cash"] + bid * (1 - c["slippage_fraction"]) * p["quantity"] - c["fee_per_side"]
+        self._track_daily_floor(equity)
+        _, daily_loss, _ = self.effective_risk_limits()
+        reason = p.get("exit_pending_reason")
+        if equity <= c["capital_floor"] + c["safety_buffer"]:
+            s["capital_halted"] = True
+            reason = "ACCOUNT_RISK_EXIT"
+        if s["day_start"] - equity >= daily_loss:
+            s["daily_loss_halted"] = True
+            reason = "ACCOUNT_RISK_EXIT"
+        if not reason and s["daily_floor_halted"]:
+            reason = "DAILY_PROFIT_FLOOR"
+        if not reason and (now.strftime("%H:%M") >= c["force_exit_clock"] or (self.folder / "STOP").exists()):
+            reason = "SESSION_OR_KILL"
+        limit = p.get("max_hold_minutes", c["max_hold_minutes"])
+        overlay = (self._base_c.get("adaptive_routing") or {}).get("expiry_overlay", {})
+        if (
+            overlay.get("enabled")
+            and p.get("expiry") == now.date().isoformat()
+            and now.strftime("%H:%M") >= overlay["start_clock"]
+        ):
+            limit = min(limit, overlay["max_hold_minutes"])
+        if not reason and (now - stamp(p["entered"])).total_seconds() >= limit * 60:
+            reason = "MAX_HOLD_EXIT"
+        if s["daily_floor_active"]:
+            p["high"] = max(bid, p["high"])
+            floor_bid = (s["day_start"] + s["daily_floor"] - s["cash"] + c["fee_per_side"]) / (
+                p["quantity"] * (1 - c["slippage_fraction"])
+            )
+            p["stop"] = max(p["stop"], floor_bid, p["high"] * (1 - c["profit_floor"]["tight_trail_fraction"]))
+        if not reason and bid <= p["stop"]:
+            reason = "STOP"
+        if not reason and bid >= p["target"]:
+            reason = "TARGET"
+        if reason:
+            self.close(bid, now, reason)
+        else:
+            s["equity"] = equity
+            s["peak_equity"] = max(s["peak_equity"], equity)
+            s["max_drawdown"] = max(s["max_drawdown"], s["peak_equity"] - equity)
+            self.save()
+
+    def sync_live(self, force=False):
+        if self.broker.path.exists():
+            self._apply_verified(self.broker.resolve())
+            force = True
+        if (
+            force
+            or time.monotonic() - self.broker.last_sync >= self._base_c["execution"]["reconcile_seconds"]
+        ):
+            self.broker.reconcile(self.s["position"])
 
     def step(self, snap: dict, now: datetime | None = None) -> dict:
         now = now or datetime.now(IST)
         validate_fast_snapshot(snap, now, self._base_c)
-        self.c = self._select_regime_config(snap)
+        metrics = self._bar_metrics(snap["bars"])
+        self.c = self._select_regime_config(snap, now, metrics)
         c, s = self.c, self.s
         ts = stamp(snap["timestamp"])
         if s["last_snapshot"] and ts <= stamp(s["last_snapshot"]):
             raise Blocked("Snapshot time must increase strictly")
         source = snap.get("source")
+        if self.live and source != "upstox-fast-1m-v02":
+            raise Blocked("Live execution requires an Upstox market snapshot")
         if source not in ("upstox-fast-1m-v02", "synthetic-fast-test-only"):
             raise Blocked("Unsupported fast source schema")
         if s["dataset_source"] and source != s["dataset_source"]:
@@ -1063,6 +1406,9 @@ class QuickPracticeEngine(PaperEngine):
                     pending=None,
                     last_loss_direction=None,
                     direction_cooldown_until=None,
+                    chop_cooldown_until=None, chase_block=None,
+                    daily_profit_peak=0., daily_floor_active=False, daily_floor_halted=False, daily_floor=0.,
+                    daily_loss_halted=False,
                 )
 
             if day not in s["daily"]:
@@ -1100,7 +1446,7 @@ class QuickPracticeEngine(PaperEngine):
                     raise Blocked("Open position has no fresh quote")
                 bid = finite(o["bid"])
                 qty = p["quantity"]
-                if bid <= 0 or finite(o.get("bid_qty", 0)) < qty:
+                if bid <= 0 or finite(o.get("bid_qty", 0)) < (p["lot"] if self.live else qty):
                     raise Blocked("Open position lacks executable bid depth")
                 _, eff_daily_loss_limit, _ = self.effective_risk_limits()
                 liquidation = s["cash"] + bid * (1.0 - c["slippage_fraction"]) * qty - c["fee_per_side"]
@@ -1108,11 +1454,19 @@ class QuickPracticeEngine(PaperEngine):
                     liquidation <= c["capital_floor"] + c["safety_buffer"]
                     or s["day_start"] - liquidation >= eff_daily_loss_limit
                 )
+                self._track_daily_floor(liquidation)
+                if s["daily_floor_active"]:
+                    # Liquidating at this bid would recover the protected cash floor, including exit costs.
+                    floor_bid = (s["day_start"] + s["daily_floor"] - s["cash"] + c["fee_per_side"]) / (qty*(1-c["slippage_fraction"]))
+                    p["stop"] = max(p["stop"], floor_bid, p["high"] * (1-c["profit_floor"]["tight_trail_fraction"]))
                 held_sec = (now - stamp(p["entered"])).total_seconds()
+                if (c.get("adaptive_routing") and p.get("regime_profile") == "normal"
+                    and metrics["trend"] == (1 if p["kind"] == "CE" else -1) and strong_trend(c["adaptive_routing"], metrics)):
+                    p["target"] = max(p["target"], p["entry"] * (1 + c["target_fraction"]))
                 time_exit = held_sec >= c["max_hold_minutes"] * 60
                 stall_vix_cap = float(c.get("early_stall_max_vix", 0.0))
                 stall_active = bool(c.get("early_stall_exit")) or (
-                    stall_vix_cap > 0.0 and finite((snap.get("vix") or {}).get("value")) < stall_vix_cap
+                    stall_vix_cap > 0.0 and (snap.get("vix") or {}).get("value") is not None and finite(snap["vix"]["value"]) < stall_vix_cap
                 )
                 stall_exit = False
                 if stall_active and held_sec >= 8 * 60:
@@ -1131,7 +1485,17 @@ class QuickPracticeEngine(PaperEngine):
                         ):
                             stall_exit = True
                 stop_file = (self.folder / "STOP").exists()
-                if bid <= p["stop"]:
+                if s["day_start"] - liquidation >= eff_daily_loss_limit:
+                    s["daily_loss_halted"] = True
+                if liquidation <= c["capital_floor"] + c["safety_buffer"]:
+                    s["capital_halted"] = True
+                if p.get("exit_pending_reason"):
+                    self.close(bid, now, p["exit_pending_reason"])
+                elif risk_exit:
+                    self.close(bid, now, "ACCOUNT_RISK_EXIT")
+                elif s["daily_floor_halted"]:
+                    self.close(bid, now, "DAILY_PROFIT_FLOOR")
+                elif bid <= p["stop"]:
                     if p["stop"] > p["entry"] * (1.0 + c["breakeven_lock_fraction"] + 1e-5):
                         stop_reason = "TRAIL_STOP"
                     elif p["stop"] >= p["entry"]:
@@ -1141,8 +1505,6 @@ class QuickPracticeEngine(PaperEngine):
                     self.close(bid, now, stop_reason)
                 elif bid >= p["target"]:
                     self.close(bid, now, "TARGET")
-                elif risk_exit:
-                    self.close(bid, now, "ACCOUNT_RISK_EXIT")
                 elif stall_exit:
                     self.close(bid, now, "EARLY_STALL_EXIT")
                 elif time_exit:
@@ -1161,9 +1523,13 @@ class QuickPracticeEngine(PaperEngine):
                             if gain_peak >= g_th:
                                 p["stop"] = max(p["stop"], p["entry"] * (1.0 + l_fr))
 
+            if not s["position"]:
+                self._track_daily_floor(s["cash"])
+            if s["daily_floor_active"]:
+                c["_conviction_min"] = max(c.get("_conviction_min", 0.), c["profit_floor"]["conviction_efficiency"])
             try:
                 if evaluate_fast is _DEFAULT_EVALUATE_FAST:
-                    report = evaluate_fast(snap, c, breadth_history=self._breadth_history)
+                    report = evaluate_fast(snap, c, breadth_history=self._breadth_history, metrics=metrics)
                 else:
                     report = evaluate_fast(snap, c)
             except (Blocked, KeyError, ValueError, TypeError, ZeroDivisionError) as exc:
@@ -1179,12 +1545,21 @@ class QuickPracticeEngine(PaperEngine):
                     vetoes=["INVALID_ENTRY_EVIDENCE:" + type(exc).__name__],
                     status="PRACTICE_FAST_SCALP_NOT_PROFIT_PROVEN",
                 )
+            if self.live:
+                report["status"] = "LIVE_SIGNAL_EVALUATION"
             s["last_decision"] = report
             direction = report["direction"]
+            if not s["position"]:
+                self._apply_tick_risk(report["setup_type"])
+            if s.get("chase_block") != [report["setup_type"], direction]:
+                s["chase_block"] = None
             cooldown_reason = None
             if s["capital_halted"]:
                 direction = 0
                 cooldown_reason = "CAPITAL_FLOOR_HALT"
+            elif s.get("chop_cooldown_until") and ts < stamp(s["chop_cooldown_until"]):
+                direction = 0
+                cooldown_reason = "CHOP_STOP_COOLDOWN"
             elif s["cooldown_until"] and ts < stamp(s["cooldown_until"]):
                 direction = 0
                 cooldown_reason = "SESSION_OR_COOLDOWN_OR_HALT"
@@ -1213,9 +1588,11 @@ class QuickPracticeEngine(PaperEngine):
             halt_reason = None
             if s["capital_halted"] or equity <= c["capital_floor"] + c["safety_buffer"]:
                 halt_reason = "CAPITAL_FLOOR_HALT"
-            elif s["day_start"] - equity >= eff_daily_loss_limit:
+            elif s["daily_loss_halted"] or s["day_start"] - equity >= eff_daily_loss_limit:
                 halt_reason = "DAILY_LOSS_HALT"
-            elif s["cash"] - s["day_start"] >= eff_daily_profit_lock:
+            elif s["daily_floor_halted"]:
+                halt_reason = "DAILY_PROFIT_FLOOR"
+            elif not (c.get("profit_floor") or {}).get("enabled") and s["cash"] - s["day_start"] >= eff_daily_profit_lock:
                 halt_reason = "DAILY_PROFIT_LOCK"
             elif s["trades_today"] >= c["max_trades_day"]:
                 halt_reason = "MAX_TRADES_DAY"
@@ -1233,47 +1610,32 @@ class QuickPracticeEngine(PaperEngine):
             if pending and not s["position"] and not halted:
                 s["pending"] = None
                 o = options.get(pending["key"])
-                if o and direction == pending["direction"] and _fast_option_ok(o, now, c):
+                if o and direction == pending["direction"] and self._chased(pending, o, report):
+                    s["chase_block"] = [report["setup_type"], direction]
+                    cooldown_reason = "FAST_TICK_CHASE_ABORT"
+                    self.log("CHASE_ABORT", now, key=o["key"], proposal_ask=pending.get("ask"), current_ask=o["ask"])
+                elif o and direction == pending["direction"] and self._entry_option_ok(o, now):
+                    self._apply_tick_risk(pending.get("setup"))
                     qty, entry = self.budget(o)
                     if qty and min(o["ask_qty"], o["bid_qty"]) >= qty:
-                        s["cash"] -= entry * qty + c["fee_per_side"]
-                        s["position"] = dict(
-                            key=o["key"],
-                            kind=o["kind"],
-                            strike=o["strike"],
-                            quantity=qty,
-                            entry=entry,
-                            entered=now.isoformat(),
-                            stop=entry * (1.0 - c["stop_fraction"]),
-                            target=entry * (1.0 + c["target_fraction"]),
-                            high=entry,
-                            regime_profile="low_vix" if (self._low_vix_c is not None and c is self._low_vix_c) else "normal",
-                        )
-                        s["trades_today"] += 1
-                        entered_now = True
-                        self.log(
-                            "PAPER_ENTRY",
-                            now,
-                            key=o["key"],
-                            strike=o["strike"],
-                            option_kind=o["kind"],
-                            quantity=qty,
-                            entry=round(entry, 2),
-                            setup=report["setup_type"],
-                        )
+                        entered_now = self._enter(o, qty, entry, now, snap, report, pending)
 
             # Evaluate new candidate setup on EVERY live tick/bar when flat!
             reason = "IN_POSITION" if s["position"] else (cooldown_reason or "NO_FAST_SETUP")
-            if direction and not s["position"] and not halted and not entered_now:
+            if report["setup_type"] == "FAST_TICK_BREAKOUT" and not c.get("_spot_fresh", True):
+                direction = 0
+                reason = "STALE_TICK_PROPOSAL_SPOT"
+            if direction and not s["position"] and not halted and not entered_now and not s.get("chase_block"):
                 kind = "CE" if direction == 1 else "PE"
-                candidates = [o for o in options.values() if o["kind"] == kind and _fast_option_ok(o, now, c)]
+                candidates = [o for o in options.values() if o["kind"] == kind and self._entry_option_ok(o, now)]
                 target_delta = float(c.get("target_delta", 0.58))
                 candidates.sort(key=lambda o: abs(abs(o["greeks"]["delta"]) - target_delta))
                 reason = "RISK_OR_GREEKS_OR_LIQUIDITY_VETO"
                 for o in candidates:
                     qty, _ = self.budget(o)
                     if qty:
-                        s["pending"] = dict(key=o["key"], direction=direction, created=snap["timestamp"])
+                        s["pending"] = dict(key=o["key"], direction=direction, created=snap["timestamp"],
+                                            setup=report["setup_type"], ask=o["ask"], spot=report["features"]["spot_live"])
                         reason = f"SIGNAL_PENDING_{kind}"
                         break
             elif halted and not s["position"]:
@@ -1300,6 +1662,7 @@ class QuickPracticeEngine(PaperEngine):
             s["equity"] = s["cash"] + mtm2
             s["peak_equity"] = max(s["peak_equity"], s["equity"])
             s["max_drawdown"] = max(s["max_drawdown"], s["peak_equity"] - s["equity"])
+            self._track_daily_floor(s["equity"])
             daily.update(end_equity=s["equity"], last_snapshot=snap["timestamp"], snapshots=daily["snapshots"] + 1)
             s["sample_last_time"] = snap["timestamp"]
 
@@ -1311,7 +1674,7 @@ class QuickPracticeEngine(PaperEngine):
             return self.summary()
         except Exception:
             if not committed:
-                self.s = original
+                self.s = json.loads(self.path.read_text()) if self.live and self.path.exists() else original
             raise
         finally:
             self._staging = False
@@ -1320,14 +1683,17 @@ class QuickPracticeEngine(PaperEngine):
     def summary(self):
         result = super().summary()
         result.update(
+            mode="LIVE" if self.live else "PRACTICE",
             engine_version=self.c["engine_version"],
             timeframe=self.c["timeframe"],
             source=self.s.get("dataset_source"),
             capital_halted=self.s.get("capital_halted", False),
+            daily_profit_peak=round(self.s["daily_profit_peak"], 2), daily_floor=round(self.s["daily_floor"], 2),
+            daily_floor_active=self.s["daily_floor_active"], daily_floor_halted=self.s["daily_floor_halted"],
             cooldown_until=self.s.get("cooldown_until"),
             gap_warnings=self.s.get("gap_warnings", 0),
             last_decision=self.s.get("last_decision"),
-            warning="Research paper simulation; not a forecast or real-money result",
+            warning="Verified broker fills with estimated fees" if self.live else "Paper fills with estimated fees",
         )
         return result
 
@@ -1336,12 +1702,14 @@ class QuickPracticeEngine(PaperEngine):
         for day, d in sorted(self.s["daily"].items()):
             trades = [t for t in self.s["trades"] if stamp(t["exited"]).date().isoformat() == day]
             entry_fees = sum(
-                self.c["fee_per_side"] for t in self.s["trades"] if stamp(t["entered"]).date().isoformat() == day
+                t.get("entry_fees", self.c["fee_per_side"]) for t in self.s["trades"] if stamp(t["entered"]).date().isoformat() == day
             )
             p = self.s["position"]
             if p and stamp(p["entered"]).date().isoformat() == day:
-                entry_fees += self.c["fee_per_side"]
-            exit_fees = len(trades) * self.c["fee_per_side"]
+                entry_fees += p.get("entry_fees", self.c["fee_per_side"])
+            exit_fees = sum(t.get("exit_fees",self.c["fee_per_side"]) for t in trades)
+            if p and stamp(p["entered"]).date().isoformat() == day:
+                exit_fees += p.get("exit_fees",0.)
             daily_rows.append(
                 dict(
                     date=day,
@@ -1357,7 +1725,7 @@ class QuickPracticeEngine(PaperEngine):
                     last_snapshot=d["last_snapshot"],
                     max_gap_seconds=round(d["max_gap_seconds"], 3),
                     source=self.s["dataset_source"],
-                    scope="Fast 1m+tick practice snapshots; open-position equity includes estimated exit costs",
+                    scope="Fast 1m+tick snapshots with estimated exit costs in open-position equity",
                 )
             )
         if daily_rows:
@@ -1367,12 +1735,13 @@ class QuickPracticeEngine(PaperEngine):
                 w.writerows(daily_rows)
         with (self.folder / "trades.csv").open("w", newline="", encoding="utf8") as f:
             fields = ["key", "entered", "exited", "quantity", "entry", "exit", "net_pnl", "charges", "reason"]
+            fields += ["setup","regime","entry_vix","entry_fees","exit_fees"]
             w = csv.DictWriter(f, fieldnames=fields)
             w.writeheader()
             w.writerows(self.s["trades"])
         summary = self.summary()
         summary["observed_days"] = len(daily_rows)
         summary["net_pnl_reconciliation_error"] = round(sum(r["net_pnl"] for r in daily_rows) - summary["net_pnl"], 2)
-        summary["coverage_note"] = "Fast 1-minute + sub-minute tick paper session."
+        summary["coverage_note"] = "Fast 1-minute and sub-minute ticks with " + ("verified broker fills." if self.live else "paper fills.")
         atomic(self.folder / "summary.json", summary)
         return summary

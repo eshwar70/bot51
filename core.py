@@ -60,6 +60,20 @@ def atomic(path, data):
         os.fsync(f.fileno())
     os.replace(temp, path)
 
+def sync_directory(path):
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def durable(path, data):
+    atomic(path, data)
+    sync_directory(Path(path).parent)
+
+
 def emit(path, data):
     with Path(path).open('a', encoding='utf8') as f:
         f.write(json.dumps(data, allow_nan=False) + '\n')
@@ -248,7 +262,9 @@ def option_ok(o, now, c):
             return False
         if not 0 <= (now-stamp(o['quote_time'])).total_seconds() <= c['quote_max_age_seconds']:
             return False
-        if not 2 <= (date.fromisoformat(o['expiry'])-now.date()).days <= 14:
+        dte = (date.fromisoformat(o['expiry'])-now.date()).days
+        allow_expiry = ((c.get('adaptive_routing') or {}).get('expiry_overlay') or {}).get('enabled')
+        if not (2 <= dte <= 14 or (dte == 0 and allow_expiry)):
             return False
         if finite(o['lot']) <= 0 or int(o['lot']) != finite(o['lot']):
             return False
@@ -269,10 +285,10 @@ def option_ok(o, now, c):
 
 
 class PaperEngine:
-    def __init__(self, c, folder):
+    def __init__(self, c, folder, state_filename="practice_state.json"):
         self.c, self.folder = c, Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
-        self.path = self.folder/'practice_state.json'
+        self.path = self.folder/state_filename
         digest = hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()
         self.s = json.loads(self.path.read_text()) if self.path.exists() else dict(
             config_hash=digest, initial_wallet=c['initial_wallet'], cash=c['initial_wallet'],
@@ -283,7 +299,8 @@ class PaperEngine:
             raise Blocked('Configuration differs from saved wallet. Use a separate run folder.')
 
     def save(self):
-        atomic(self.path, self.s)
+        writer = durable if self.path.name == "live_state.json" else atomic
+        writer(self.path, self.s)
 
     def decide(self, snapshot):
         return votes(snapshot)
