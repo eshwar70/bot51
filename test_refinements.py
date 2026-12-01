@@ -13,7 +13,14 @@ from unittest.mock import patch
 from adaptive import regime_metrics
 from core import Blocked
 from fast_practice import QuickPracticeEngine, evaluate_fast
-from test_adaptive import NOW, config, history, snapshot, websocket_snapshot
+from test_adaptive import (
+    NOW,
+    config,
+    funded_config,
+    history,
+    snapshot,
+    websocket_snapshot,
+)
 from winner_51_bot import run_replay
 
 
@@ -62,7 +69,7 @@ class EntryControls(unittest.TestCase):
 
     def test_pending_tick_loses_eligibility_on_rest_and_momentum_can_rearm(self):
         with tempfile.TemporaryDirectory() as tmp:
-            e = QuickPracticeEngine({**config(), "fast_tick_enabled": True}, tmp)
+            e = QuickPracticeEngine({**funded_config(), "fast_tick_enabled": True}, tmp)
             e._breadth_history = history()
             e.step(websocket_snapshot(shape="tick"), NOW)
             self.assertEqual(e.s["pending"]["setup"], "FAST_TICK_BREAKOUT")
@@ -83,7 +90,7 @@ class EntryControls(unittest.TestCase):
 class SpikeSizing(unittest.TestCase):
     def test_confirmation_rechecks_rolling_breadth_before_sizing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            e = QuickPracticeEngine(config(), tmp)
+            e = QuickPracticeEngine(funded_config(), tmp)
             e._breadth_history = history()
             for delay in (0, 2.5):
                 t = NOW + timedelta(seconds=delay)
@@ -99,7 +106,7 @@ class SpikeSizing(unittest.TestCase):
 
     def test_opt_in_tick_in_high_vix_keeps_the_wider_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
-            e = QuickPracticeEngine({**config(), "fast_tick_enabled": True}, tmp)
+            e = QuickPracticeEngine({**funded_config(), "fast_tick_enabled": True}, tmp)
             e._breadth_history = history()
             for delay in (0, 2.5, 5):
                 t = NOW + timedelta(seconds=delay)
@@ -126,7 +133,7 @@ class SpikeSizing(unittest.TestCase):
                 self.subTest(side=side, vix=vix, rolling=rolling, eff=eff, streak=streak, cap=cap, cash=cash),
                 tempfile.TemporaryDirectory() as tmp,
             ):
-                c = {**config(), "planned_risk": cap}
+                c = {**funded_config(), "planned_risk": cap}
                 e = QuickPracticeEngine(c, tmp)
                 if rolling:
                     e._breadth_history = history()
@@ -215,7 +222,7 @@ class SessionSquareOff(unittest.TestCase):
             tape = base / "tape.jsonl"
             tape.write_text("".join(json.dumps(s) + "\n" for s in frames))
             with redirect_stdout(io.StringIO()):
-                run_replay(config(), base / "run", str(tape))
+                run_replay(funded_config(), base / "run", str(tape))
             with (base / "run" / "trades.csv").open() as f:
                 trades = list(csv.DictReader(f))
             self.assertEqual(len(trades), 2)

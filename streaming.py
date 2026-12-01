@@ -18,11 +18,14 @@ class UpstoxStreams:
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.quotes = {}
+        self.held_key = None
+        self.held_marks = deque()
         self.tick_history = timedelta(seconds=2 * tick_window_seconds)
         self.ticks = deque()
         self.desired = {INDEX, VIX}
         self.market = None
         self.online = False
+        self.portfolio_healthy = False
         self.epoch = 0
         self.portfolio_event = threading.Event()
         self.sockets = {}
@@ -42,7 +45,7 @@ class UpstoxStreams:
                 stream = sdk.PortfolioDataStreamer(client, order_update=True, position_update=True)
                 feeder = PortfolioDataFeeder(client, order_update=True, position_update=True)
                 stream.on("message", self.portfolio_update)
-                stream.on("open", self.reconnected)
+                stream.on("open", self.portfolio_open)
             else:
                 stream = sdk.MarketDataStreamerV3(client, [], "full")
                 feeder = MarketDataFeederV3(client)
@@ -86,7 +89,10 @@ class UpstoxStreams:
                 host = urlparse(url)
                 if host.scheme != "wss" or not (host.hostname or "").endswith(".upstox.com"):
                     raise Blocked("Invalid authorized stream URL")
-                ws = websocket.WebSocketApp(url, on_open=on_open, on_message=stream.handle_message)
+                def on_error(ws, error):
+                    if portfolio:
+                        self.portfolio_down()
+                ws = websocket.WebSocketApp(url, on_open=on_open, on_message=stream.handle_message, on_error=on_error)
                 with self.lock:
                     if self.stop.is_set():
                         return
@@ -106,7 +112,9 @@ class UpstoxStreams:
             finally:
                 with self.lock:
                     self.sockets.pop(portfolio, None)
-                    if not portfolio:
+                    if portfolio:
+                        self.portfolio_healthy = False
+                    else:
                         self.online = False
                         self.quotes.clear()
                         self.ticks.clear()
@@ -120,6 +128,22 @@ class UpstoxStreams:
             self.epoch += 1
             self.portfolio_event.set()
 
+    def portfolio_open(self):
+        with self.lock:
+            self.portfolio_healthy = True
+            self.reconnected()
+
+    def portfolio_down(self):
+        with self.lock:
+            self.portfolio_healthy = False
+            self.reconnected()
+
+    def needs_reconciliation(self):
+        with self.lock:
+            dirty = self.portfolio_event.is_set()
+            self.portfolio_event.clear()
+            return dirty or not self.portfolio_healthy
+
     def market_open(self):
         with self.lock:
             self.quotes.clear()
@@ -132,8 +156,10 @@ class UpstoxStreams:
             row = json.loads(message) if isinstance(message, (str, bytes)) else message
             if row.get("update_type") in ("order", "position") or row.get("order_id"):
                 self.portfolio_event.set()
+            else:
+                self.portfolio_down()
         except (TypeError, ValueError, AttributeError):
-            self.portfolio_event.set()
+            self.portfolio_down()
 
     def subscribe(self, keys):
         with self.lock:
@@ -149,6 +175,20 @@ class UpstoxStreams:
             except Exception:
                 # Failed changes will be retried on the next snapshot or reconnect.
                 self.quotes.clear()
+
+    def watch_position(self, key):
+        with self.lock:
+            if key != self.held_key:
+                self.held_marks.clear()
+                self.held_key = key
+
+    def take_marks(self, key):
+        with self.lock:
+            if self.held_key != key:
+                return []
+            marks = list(self.held_marks)
+            self.held_marks.clear()
+            return marks
 
     def receive(self, message):
         if not message.get("currentTs"):
@@ -186,6 +226,10 @@ class UpstoxStreams:
                         if not 0 < bid <= ask or min(bq, aq) <= 0:
                             self.quotes.pop(key, None)
                             continue
+                        if key == self.held_key:
+                            # Preserve intracycle peaks and retracements, coalescing identical depth updates.
+                            if not self.held_marks or self.held_marks[-1][1:] != (bid, bq):
+                                self.held_marks.append((ts, bid, bq))
                         quote["depth"] = {
                             "buy": [dict(price=bid, quantity=bq)],
                             "sell": [dict(price=ask, quantity=aq)],
@@ -215,6 +259,7 @@ class UpstoxStreams:
 
     def close(self):
         self.stop.set()
+        self.portfolio_down()
         with self.lock:
             sockets = list(self.sockets.values())
         for ws in sockets:

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -27,6 +28,8 @@ class ExchangeDouble:
     """Return exchange quantities and fill averages independently of the strategy wallet."""
 
     def __init__(self):
+        self.account = uuid.uuid4().hex
+        self.funds = 1_000_000.
         self.orders = {}
         self.qty = {}
         self.requests = []
@@ -36,6 +39,12 @@ class ExchangeDouble:
         self.ask, self.bid = 100.0, 99.6
         self.timestamp = ExchangeClock.now(IST).isoformat()
         self.freeze = 1755
+
+    def validate_daily_token(self, now):
+        return None
+
+    def egress_ip(self):
+        return "192.0.2.10"
 
     def fill(self, key, qty, side, tag, price):
         oid = str(len(self.orders) + 1)
@@ -59,7 +68,17 @@ class ExchangeDouble:
     def request(self, method, path, params=None, body=None):
         self.requests.append((method, path, params, body))
         if path.endswith("/profile"):
-            return {"user_id": "model-test"}
+            return dict(user_id=self.account, is_active=True, exchanges=["NFO"], products=["I"], order_types=["LIMIT"])
+        if path.endswith("/user/ip"):
+            return {"primary_ip": self.egress_ip()}
+        if method == "OPTIONS":
+            return {}
+        if path.endswith("/get-funds-and-margin"):
+            return {"available_to_trade": {"cash_available_to_trade": {"total": self.funds}}}
+        if path.endswith("/profit-loss/charges"):
+            return {"charges_breakdown": {"total": 0.0}}
+        if path.endswith("/charges/brokerage"):
+            return {"charges": {"total": 20.0}}
         if path.endswith("/short-term-positions"):
             return [dict(instrument_token=k, quantity=v, product="I") for k, v in self.qty.items()]
         if path.endswith("/retrieve-all"):
@@ -86,6 +105,9 @@ class ExchangeDouble:
                 self.lost_ack = False
                 raise PendingExecution("Transport timeout after accepting order")
             return {"order_ids": ids}
+        if path.endswith("/order/trades"):
+            row = self.orders[params["order_id"]]
+            return [{**row, "trade_id": "EX-" + row["order_id"], "quantity": row["filled_quantity"]}] if row["filled_quantity"] else []
         if path.endswith("/details"):
             return self.orders[params["order_id"]]
         if path.endswith("/positions/exit"):
@@ -99,12 +121,17 @@ class ExecutionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.c = config()
+        env = patch.dict(os.environ, XDG_STATE_HOME=self.tmp.name)
+        env.start()
+        self.addCleanup(env.stop)
+        self.c = {**config(), "daily_loss_limit": 16000.}
         self.api = ExchangeDouble()
         self.b = LiveUpstoxBroker(self.c, self.tmp.name, transport=self.api)
         self.clock = patch("live_broker.datetime", ExchangeClock)
         self.clock.start()
         self.addCleanup(self.clock.stop)
+        self.b.start()
+        self.addCleanup(self.b.close)
         self.option = next(o for o in snapshot()["options"] if o["kind"] == "CE")
         self.ctx = dict(
             time=NOW.isoformat(),
@@ -159,7 +186,7 @@ class ExecutionTests(unittest.TestCase):
             (restarted.s["trades_today"], restarted.s["position"]["quantity"], restarted.s["cash"]),
             (1, 130, 36960.0),
         )
-        self.assertEqual(sum(x[1].endswith("/place") for x in self.api.requests), 1)
+        self.assertEqual(sum(x[0] == "POST" and x[1].endswith("/place") for x in self.api.requests), 1)
         self.api.partial_next = 65
         restarted.close(1.0, NOW, "STOP")
         self.assertEqual(restarted.s["position"]["quantity"], 65)
@@ -169,14 +196,15 @@ class ExecutionTests(unittest.TestCase):
         self.assertAlmostEqual(restarted.s["cash"] - 50000, restarted.s["trades"][0]["net_pnl"])
 
     def test_freeze_limit_auto_slice_tick_rounding_and_position_exit(self):
+        self.c.update(initial_wallet=1_000_000., daily_loss_limit=300_000.)
         self.api.freeze = 650
         self.option["freeze_quantity"] = 650
-        self.assertEqual(self.b.slice_sizes(self.option, 1950), [1755, 195])
+        self.assertEqual(self.b.slice_sizes(self.option, 1950), [650, 650, 650])
         self.assertEqual(self.b.limit_price("BUY", 99.6, 100, 0.05, 100.2), 100.10)
         a = self.b.execute("BUY", self.option, 1950, None, self.ctx)
         self.assertEqual(a["filled"], 1950)
         self.assertTrue(all(o["quantity"] <= 650 for o in self.api.orders.values()))
-        self.assertEqual(a["fees"], 160.0)
+        self.assertEqual(a["fees"], 120.0)
         self.b.acknowledge(a)
         self.b.settings["auto_slice"] = False
         self.assertEqual(self.b.slice_sizes(self.option, 1950), [650, 650, 650])
@@ -188,7 +216,7 @@ class ExecutionTests(unittest.TestCase):
             all(
                 not r[3]["slice"]
                 for r in self.api.requests
-                if r[1].endswith("/place") and r[3]["transaction_type"] == "SELL"
+                if r[0] == "POST" and r[1].endswith("/place") and r[3]["transaction_type"] == "SELL"
             )
         )
         self.b.acknowledge(a)
@@ -203,7 +231,7 @@ class ExecutionTests(unittest.TestCase):
             entry_tags=[a["parts"][0]["tag"]],
         )
         a = self.b.execute("SELL", self.option, 65, p, {"time": NOW.isoformat(), "reason": "SESSION_OR_KILL"})
-        self.assertEqual((a["filled"], a["native"]), (65, True))
+        self.assertEqual((a["filled"], a["native"]), (65, False))
 
     def test_reconcile_ownership_and_spread(self):
         k = self.option["key"]
@@ -212,6 +240,8 @@ class ExecutionTests(unittest.TestCase):
             self.b.execute("BUY", self.option, 65, None, self.ctx)
         self.assertFalse(any(x[0] == "POST" for x in self.api.requests))
         self.api.qty[k] = 0
+        self.b.close()
+        self.b.start()
         self.api.ask = 115
         a = self.b.execute("BUY", self.option, 65, None, self.ctx)
         self.assertEqual(a["filled"], 0)
@@ -261,7 +291,7 @@ class ExecutionTests(unittest.TestCase):
             result = self.b.resolve()
             self.b.acknowledge(result)
         self.assertEqual((result["filled"], result["fees"]), (0, 0.0))
-        self.assertEqual(sum(p.endswith("/place") for _, p, _, _ in self.api.requests), 1)
+        self.assertEqual(sum(m == "POST" and p.endswith("/place") for m, p, _, _ in self.api.requests), 1)
 
 
 class StreamTests(unittest.TestCase):

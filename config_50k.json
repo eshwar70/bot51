@@ -199,7 +199,7 @@
   "execution": {
     "live_enabled": true,
     "validity": "IOC",
-    "auto_slice": true,
+    "auto_slice": false,
     "native_risk_exit": false,
     "freeze_quantity": 1755,
     "max_lots_per_slice": 27,

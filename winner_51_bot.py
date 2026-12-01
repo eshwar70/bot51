@@ -14,6 +14,8 @@ import signal
 import sys
 import time
 import zoneinfo
+from concurrent.futures import Future, wait
+import threading
 
 IST = zoneinfo.ZoneInfo("Asia/Kolkata")
 
@@ -81,6 +83,59 @@ def print_banner(c: dict, folder: Path, mode="practice"):
     print(f"Stop Control: Touch {folder / 'STOP'} or Ctrl+C to terminate cleanly\n", flush=True)
 
 
+def shutdown_reason(c, folder, now, engine=None):
+    if now.strftime("%H:%M") >= c["force_exit_clock"]:
+        return "FORCE_EXIT_CLOCK"
+    if engine:
+        s = engine.s
+        if s.get("position") and stamp(s["position"]["entered"]).date() != now.date():
+            return "SESSION_OR_KILL"
+        if s.get("capital_halted") or (s.get("day") == now.date().isoformat() and s.get("daily_loss_halted")):
+            return "ACCOUNT_RISK_EXIT"
+        if s.get("day") == now.date().isoformat() and s.get("daily_floor_halted"):
+            return "DAILY_PROFIT_FLOOR"
+        if s.get("shutdown_day") == now.date().isoformat():
+            return s.get("shutdown_reason")
+    if not running or (folder / "STOP").exists():
+        return "SESSION_OR_KILL"
+    return None
+
+
+def drain_live(c, folder, engine, reason):
+    engine.latch_shutdown(datetime.now(IST), reason)
+    now = datetime.now(IST)
+    escalation = now.replace(hour=15, minute=24, second=0, microsecond=0)
+
+    def deadline_alert():
+        broker = engine.broker
+        unresolved = engine.s["position"] or broker.exposure or broker.path.exists() or broker.exit_path.exists()
+        if unresolved and not broker.flat_verified:
+            broker.alert(
+                "Flatness unconfirmed before the 15:25 IST broker square-off. Check the account immediately."
+            )
+
+    timer = threading.Timer(max(0.0, (escalation - now).total_seconds()), deadline_alert)
+    timer.daemon = True
+    timer.start()
+    try:
+        while True:
+            now = datetime.now(IST)
+            # A manual stop can cross the timed liquidation clock during recovery.
+            reason = shutdown_reason(c, folder, now, engine) or reason
+            engine.latch_shutdown(now, reason)
+            try:
+                engine.priority_square_off(now, reason)
+                engine.reports()
+                return
+            except Blocked as exc:
+                engine.broker.alert(f"{reason}: {exc}; verify working orders and net exposure")
+                if now.strftime("%H:%M") >= "15:30":
+                    raise ReconciliationError("Market closed before verified square-off") from exc
+                time.sleep(min(2.0, c["poll_seconds"]))
+    finally:
+        timer.cancel()
+
+
 def run_live(c: dict, folder: Path, mode="practice", constituents_csv=None):
     token = ensure_token()
     folder.mkdir(parents=True, exist_ok=True)
@@ -89,18 +144,19 @@ def run_live(c: dict, folder: Path, mode="practice", constituents_csv=None):
     streams = None
     try:
         if broker:
+            broker.entry_allowed = lambda: shutdown_reason(c, folder, datetime.now(IST)) is None
             broker.start()
         engine = QuickPracticeEngine(c, folder, broker)
         if live:
-            while running or broker.path.exists() or engine.s["position"]:
-                try:
-                    engine.sync_live(force=True)
-                    break
-                except PendingExecution as error:
-                    print("Reconciling outstanding live state:", error, flush=True)
-                    time.sleep(c["poll_seconds"])
-            if not running and not engine.s["position"]:
-                return
+            broker.entry_allowed = lambda: shutdown_reason(c, folder, datetime.now(IST), engine) is None
+            reason = shutdown_reason(c, folder, datetime.now(IST), engine)
+            if reason:
+                return drain_live(c, folder, engine, reason)
+            try:
+                engine.sync_live(force=True)
+            except PendingExecution:
+                # The risk loop continues recovery and can preempt it at the cutoff.
+                pass
         membership = MEMBERSHIP_PATH
         today = datetime.now(IST).date()
         for candidate in (folder / "membership.json", MEMBERSHIP_PATH):
@@ -123,6 +179,9 @@ def run_live(c: dict, folder: Path, mode="practice", constituents_csv=None):
                     raise Blocked("Install requirements.txt for live portfolio streaming") from None
                 streams = None
                 print("Upstox SDK unavailable. Using REST market quotes.", flush=True)
+        engine.streams = streams if live else None
+        if engine.streams:
+            engine.streams.watch_position((engine.s["position"] or {}).get("key"))
         api = FastUpstox(membership, config=c, stream=streams)
         atomic(folder / "effective_config.json", c)
         print_banner(c, folder, mode)
@@ -134,22 +193,39 @@ def run_live(c: dict, folder: Path, mode="practice", constituents_csv=None):
             broker.close()
 
 
+def snapshot_task(api, pinned):
+    future = Future()
+
+    def collect():
+        try:
+            future.set_result(api.snapshot(pinned_keys=pinned))
+        except Exception as exc:
+            future.set_exception(exc)
+
+    # Only the data worker touches snapshot caches. Broker and wallet remain single-writer.
+    threading.Thread(target=collect, daemon=True, name="winner51-market-data").start()
+    return future
+
+
 def _run_session(c, folder, api, engine, streams):
     global running
     live = engine.live
-    stream_epoch = -1
+    if live:
+        engine.broker.entry_allowed = lambda: shutdown_reason(c, folder, datetime.now(IST), engine) is None
     # Pre-market wait loop
     print(f"{YELLOW}⏳ Checking NSE market status...{RESET}", flush=True)
-    while running or (live and engine.s["position"]):
-        if (folder / "STOP").exists() and not engine.s["position"]:
+    while running or live:
+        if live:
+            reason = shutdown_reason(c, folder, datetime.now(IST), engine)
+            if reason:
+                return drain_live(c, folder, engine, reason)
+        if not live and (folder / "STOP").exists() and not engine.s["position"]:
             print(f"{YELLOW}STOP file detected. Exiting.{RESET}")
             return
         now_dt = datetime.now(IST)
-        if now_dt.strftime("%H:%M") >= "15:30":
-            if live and engine.s["position"]:
-                raise ReconciliationError(
-                    "Market closed with an outstanding live position. Check broker positions immediately."
-                )
+        if live and (engine.s["position"] or engine.broker.path.exists()):
+            break
+        if not live and now_dt.strftime("%H:%M") >= "15:30":
             engine.reports()
             return
         try:
@@ -170,7 +246,7 @@ def _run_session(c, folder, api, engine, streams):
             print(f"[{now_dt.strftime('%H:%M:%S')} IST] ⚠️ Market check retry: {e}", flush=True)
         time.sleep(4.0)
 
-    if not running and not (live and engine.s["position"]):
+    if not live and not running:
         return
 
     poll_sec = float(c.get("poll_seconds", 2.5))
@@ -179,62 +255,67 @@ def _run_session(c, folder, api, engine, streams):
     prev_stop = prev_pos.get("stop") if prev_pos else None
     last_scoreboard_time = 0.0
     last_heartbeat_time = 0.0
+    snapshot_future = None
 
     print(f"{GREEN}✓ Live market stream active. Evaluation running every {poll_sec}s...{RESET}\n", flush=True)
 
-    while running or (live and (engine.s["position"] or engine.broker.path.exists())):
+    while running or live:
         if live:
+            reason = shutdown_reason(c, folder, datetime.now(IST), engine)
+            if reason:
+                return drain_live(c, folder, engine, reason)
             try:
-                epoch = streams.epoch if streams else 0
-                dirty = streams and streams.portfolio_event.is_set()
-                if streams:
-                    streams.portfolio_event.clear()
-                engine.sync_live(force=bool(dirty) or epoch != stream_epoch)
-                stream_epoch = epoch
+                engine.sync_live(force=streams is None or streams.needs_reconciliation())
             except PendingExecution as exc:
                 print(str(exc), flush=True)
+                if engine.s.get("position"):
+                    try:
+                        engine.protect_live_on_data_gap(datetime.now(IST))
+                    except ReconciliationError:
+                        raise
+                    except Blocked as error:
+                        engine.broker.alert(f"Pending execution, awaiting executable risk mark: {error}")
                 time.sleep(poll_sec)
                 continue
-        if ((folder / "STOP").exists() or not running) and not engine.s.get("position"):
+        if not live and ((folder / "STOP").exists() or not running) and not engine.s.get("position"):
             print(f"\n{YELLOW}STOP file detected and no open position. Clean shutdown.{RESET}")
             break
 
         now_dt = datetime.now(IST)
         now_str = now_dt.strftime("%H:%M:%S")
 
-        if now_str >= "15:30:00":
-            if live and engine.s["position"]:
-                raise ReconciliationError(
-                    "Market closed with an outstanding live position. Check broker positions immediately."
-                )
+        if not live and now_str >= "15:30:00":
             print(f"\n{BG_RED}{BOLD} 🏁 15:30:00 IST REACHED — MARKET CLOSED. FINALIZING SESSION. {RESET}\n")
             break
 
-        if (
-            live
-            and engine.s["position"]
-            and (
-                not running
-                or (folder / "STOP").exists()
-                or now_str[:5] >= c["force_exit_clock"]
-                or stamp(engine.s["position"]["entered"]).date() != now_dt.date()
-            )
-        ):
-            try:
-                engine.close(0.0, now_dt, "SESSION_OR_KILL")
-                engine.reports()
-            except ReconciliationError:
-                raise
-            except Blocked as exc:
-                print("Awaiting verified risk exit:", exc, flush=True)
-            time.sleep(poll_sec)
-            continue
-
+        if live:
+            reason = shutdown_reason(c, folder, now_dt, engine)
+            if reason:
+                return drain_live(c, folder, engine, reason)
         pinned = {x["key"] for x in (engine.s.get("position"), engine.s.get("pending")) if x}
 
         try:
-            snap = api.snapshot(pinned_keys=pinned)
-            res = engine.step(snap, datetime.now(IST))
+            if live:
+                if snapshot_future is None:
+                    snapshot_future = snapshot_task(api, pinned)
+                done, _ = wait([snapshot_future], timeout=poll_sec)
+                if not done:
+                    reason = shutdown_reason(c, folder, datetime.now(IST), engine)
+                    if reason:
+                        return drain_live(c, folder, engine, reason)
+                    if engine.s["position"]:
+                        engine.protect_live_on_data_gap(datetime.now(IST))
+                    continue
+                completed, snapshot_future = snapshot_future, None
+                snap = completed.result()
+            else:
+                snap = api.snapshot(pinned_keys=pinned)
+            now = datetime.now(IST)
+            if live:
+                reason = shutdown_reason(c, folder, now, engine)
+                if reason:
+                    return drain_live(c, folder, engine, reason)
+            res = engine.step(snap, now)
             emit(folder / "snapshots.jsonl", snap)
         except ReconciliationError:
             raise
@@ -265,9 +346,10 @@ def _run_session(c, folder, api, engine, streams):
                         raise
                     except Blocked as error:
                         print("Awaiting executable protective quote:", error, flush=True)
-                api._status_cache = None
-                api._bars_cache = None
-                api._chain_cache = None
+                if snapshot_future is None:
+                    api._status_cache = None
+                    api._bars_cache = None
+                    api._chain_cache = None
                 time.sleep(10.0 if "429" in msg else 3.0)
                 continue
             raise
@@ -366,10 +448,11 @@ def _run_session(c, folder, api, engine, streams):
     print(f"Audit files saved in: {folder}\n", flush=True)
 
 
-def run_replay(c: dict, folder: Path, input_path: str, close_at_end=True):
+def run_replay(c: dict, folder: Path, input_path: str, close_at_end=True, *, strategy_benchmark=False):
     """Square off at every session boundary. Accept the old close_at_end argument for API compatibility."""
     folder.mkdir(parents=True, exist_ok=True)
-    engine = QuickPracticeEngine(c, folder, replay=True)
+    engine = QuickPracticeEngine(c, folder, replay=True, strategy_benchmark=strategy_benchmark)
+    print("Replay sizing:", "6dad60e synthetic strategy benchmark" if strategy_benchmark else "production full-premium ceiling")
     atomic(folder / "effective_config.json", c)
     print_banner(c, folder)
     print(f"Replaying snapshots from: {input_path}...")
@@ -448,7 +531,11 @@ def main():
         action="store_true",
         help="Replay compatibility flag. The last executable snapshot of each session now triggers square-off by default.",
     )
+    p.add_argument("--strategy-benchmark", action="store_true",
+                   help="Reproduce historical strategy sizing on synthetic replay only")
     a = p.parse_args()
+    if a.strategy_benchmark and a.command != "replay":
+        p.error("--strategy-benchmark requires replay")
 
     cfg_file = DIR_PATH / a.config if not Path(a.config).is_absolute() else Path(a.config)
     c = load_fast_config(cfg_file)
@@ -474,7 +561,7 @@ def main():
     if a.command == "replay":
         if not a.input:
             raise Blocked("Replay requires --input snapshots.jsonl")
-        run_replay(c, folder, a.input)
+        run_replay(c, folder, a.input, strategy_benchmark=a.strategy_benchmark)
         return
 
     run_live(c, folder, a.mode, a.constituents_csv)

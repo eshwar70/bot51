@@ -3,7 +3,6 @@
 Shared read-only market-data adapter and paper execution components. Use nifty_bot.py as the entry point.
 Python 3.10+, standard library only. No broker portfolio, funds, or order endpoints exist.
 """
-import argparse
 import csv
 import hashlib
 import json
@@ -11,8 +10,6 @@ import math
 import os
 from pathlib import Path
 import re
-import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,6 +46,20 @@ def finite(value):
     if not math.isfinite(v):
         raise Blocked('Non-finite numeric data')
     return v
+
+def premium_headroom(c, cash, day_start, daily_limit, available_cash, charge_gap=0.0):
+    """Maximum rupees at risk, including both sides' fees, for a fully paid option."""
+    equity = min(cash - charge_gap, available_cash)
+    return max(
+        0.0,
+        min(
+            equity - c["capital_floor"] - c["safety_buffer"],
+            equity * min(0.45, c["max_premium_loss_fraction"]),
+            daily_limit,
+            daily_limit + equity - day_start,
+        ),
+    )
+
 
 def atomic(path, data):
     path = Path(path)
@@ -295,12 +306,20 @@ class PaperEngine:
             position=None, day=None, day_start=c['initial_wallet'], trades_today=0,
             loss_streak=0, last_bar=None, last_snapshot=None, pending=None, trades=[],
             peak_equity=c['initial_wallet'], max_drawdown=0.0, equity=c['initial_wallet'])
+        if self.s['config_hash'] != digest and (c.get('execution') or {}).get('auto_slice') is False:
+            # 6dad60e used exchange auto-slicing. This is the only allowed config migration.
+            legacy = {**c, 'execution': {**c['execution'], 'auto_slice': True}}
+            old_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+            if self.s['config_hash'] == old_hash:
+                self.s['config_hash'] = digest
         if self.s['config_hash'] != digest:
             raise Blocked('Configuration differs from saved wallet. Use a separate run folder.')
 
     def save(self):
         writer = durable if self.path.name == "live_state.json" else atomic
         writer(self.path, self.s)
+        if self.path.name == "live_state.json":
+            durable(self.folder / "live_wallet_checkpoint.json", self.s)
 
     def decide(self, snapshot):
         return votes(snapshot)

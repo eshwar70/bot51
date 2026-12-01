@@ -3,7 +3,7 @@
 from datetime import datetime
 from math import isfinite
 
-from core import Blocked, ema, finite, stamp
+from core import Blocked, IST, ema, finite, stamp
 
 
 def regime_metrics(bars, cfg):
@@ -99,9 +99,51 @@ def strong_trend(r, m):
     return m["efficiency"] >= r["strong_efficiency"] and m["separation"] >= r["strong_separation"]
 
 
+# Account ceilings are never profile controls.
+PROFILE_KEYS = frozenset(
+    """
+    vix_min trend_efficiency_min target_delta delta_max max_lots max_trades_day stop_fraction
+    target_fraction breakeven_activation_fraction breakeven_lock_fraction trail_activation_fraction
+    trail_fraction early_stall_exit planned_risk max_hold_minutes entry_end_clock
+    max_premium_loss_fraction stall_minutes lunch_shield_enabled step_trail_levels
+""".split()
+)
+EXPIRY_KEYS = {
+    "enabled",
+    "start_clock",
+    "tighten_clock",
+    "target_delta",
+    "max_hold_minutes",
+    "entry_end_clock",
+    "step_trail_levels",
+}
+TICK_KEYS = {"stop_fraction", "breakeven_activation_fraction"}
+
+
+def check_override(section, allowed, base):
+    extra = set(section) - allowed
+    if extra:
+        raise Blocked("Unsupported regime override: " + ", ".join(sorted(extra)))
+    if "max_premium_loss_fraction" in section:
+        if (
+            not 0
+            < finite(section["max_premium_loss_fraction"])
+            <= min(0.45, base["max_premium_loss_fraction"])
+        ):
+            raise Blocked("Regime exceeds account premium ceiling")
+
+
 def effective_profile(base, name, m, expiry, now, setup=None, entry_vix=None):
     r = base["adaptive_routing"]
+    now = now.astimezone(IST)
+    if not 0 < finite(base["max_premium_loss_fraction"]) <= 0.45:
+        raise Blocked("Account premium ceiling exceeds 45%")
     profile = dict(base)
+    check_override(base["low_vix_regime"], PROFILE_KEYS | {"enabled"}, base)
+    for section in ("ultra_low", "spike", "chop"):
+        check_override(r[section], PROFILE_KEYS, base)
+    check_override(r["tick"], TICK_KEYS, base)
+    check_override(r["expiry_overlay"], EXPIRY_KEYS, base)
     normal_min = r.get("normal_min_vix", base["vix_min"])
     if name in ("low_vix", "ultra_low") or (entry_vix is not None and entry_vix < normal_min):
         profile.update({k: v for k, v in base["low_vix_regime"].items() if k != "enabled"})
@@ -123,9 +165,10 @@ def effective_profile(base, name, m, expiry, now, setup=None, entry_vix=None):
             profile["target_fraction"] = r["expanded_target_fraction"]
     overlay = r["expiry_overlay"]
     clock = now.strftime("%H:%M")
-    if overlay["enabled"] and expiry == now.date().isoformat() and clock >= overlay["start_clock"]:
-        profile["target_delta"] = overlay["target_delta"]
-        profile["delta_max"] = max(profile["delta_max"], overlay["target_delta"])
+    if overlay["enabled"] and expiry == now.date().isoformat():
+        if clock >= overlay["start_clock"]:
+            profile["target_delta"] = overlay["target_delta"]
+            profile["delta_max"] = max(profile["delta_max"], overlay["target_delta"])
         profile["max_hold_minutes"] = min(profile["max_hold_minutes"], overlay["max_hold_minutes"])
         profile["entry_end_clock"] = min(profile["entry_end_clock"], overlay["entry_end_clock"])
         if clock >= overlay["tighten_clock"]:
@@ -196,23 +239,11 @@ def check_config(c, validate_flat):
         if r["chop"]["trend_efficiency_min"] >= r["chop_below_efficiency"]:
             raise Blocked("Chop entry threshold must be inside the chop band")
         for name in ("ultra_low", "chop", "spike"):
-            allowed = {
-                "vix_min",
-                "trend_efficiency_min",
-                "target_delta",
-                "delta_max",
-                "max_lots",
-                "max_trades_day",
-                "stop_fraction",
-                "target_fraction",
-                "breakeven_activation_fraction",
-                "early_stall_exit",
-                "planned_risk",
-            }
-            if set(r[name]) - allowed:
-                raise Blocked("Unknown profile override in " + name)
+            check_override(r[name], PROFILE_KEYS, c)
             validate_flat({**c, **r[name]})
+        check_override(r["tick"], TICK_KEYS, c)
         x = r["expiry_overlay"]
+        check_override(x, EXPIRY_KEYS, c)
         for key in ("start_clock", "tighten_clock", "entry_end_clock"):
             clock(x, key)
         if not x["start_clock"] <= x["tighten_clock"] < x["entry_end_clock"] <= c["force_exit_clock"]:

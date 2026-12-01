@@ -20,6 +20,11 @@ def config():
     return load_fast_config(HERE / "config_fast_practice_50k.json")
 
 
+def funded_config():
+    """Allow the ₹100 test contract to exercise two-lot strategy mechanics."""
+    return {**config(), "daily_loss_limit": 16000.0}
+
+
 def snapshot(when=NOW, shape="momentum", side=1):
     start = when.replace(hour=9, minute=15, second=0, microsecond=0)
     count = int((when - start).total_seconds() // 60)
@@ -185,7 +190,7 @@ class RegimeTests(unittest.TestCase):
 
     def test_tick_chase_and_rearming(self):
         with tempfile.TemporaryDirectory() as tmp, patch("fast_practice.evaluate_fast", signal):
-            e = QuickPracticeEngine(config(), tmp)
+            e = QuickPracticeEngine(funded_config(), tmp)
             first = snapshot(shape="tick")
             e.step(first, NOW)
             for n in (1, 2):
@@ -204,7 +209,7 @@ class RegimeTests(unittest.TestCase):
                 )
             )
         with tempfile.TemporaryDirectory() as tmp, patch("fast_practice.evaluate_fast", signal):
-            e = QuickPracticeEngine(config(), tmp)
+            e = QuickPracticeEngine(funded_config(), tmp)
             e.step(first, NOW)
             t = NOW + timedelta(seconds=2.5)
             e.step(snapshot(t), t)
@@ -213,7 +218,7 @@ class RegimeTests(unittest.TestCase):
             self.assertEqual(e.c["breakeven_activation_fraction"], 0.05)
 
     def test_spike_rupee_risk_and_ultra_itm(self):
-        c = config()
+        c = funded_config()
         with tempfile.TemporaryDirectory() as tmp:
             e = QuickPracticeEngine(c, tmp)
             s = snapshot()
@@ -247,7 +252,7 @@ class RegimeTests(unittest.TestCase):
             return {**signal(s, cfg), "setup_type": "1M_MOMENTUM"}
 
         with tempfile.TemporaryDirectory() as tmp:
-            e = QuickPracticeEngine(config(), tmp)
+            e = QuickPracticeEngine(funded_config(), tmp)
             with patch("fast_practice.evaluate_fast", signal):
                 e.step(snapshot(), NOW)
             with patch("fast_practice.evaluate_fast", momentum):
@@ -304,7 +309,7 @@ class RegimeTests(unittest.TestCase):
 
     def test_house_risk_and_chop_cooldown(self):
         with tempfile.TemporaryDirectory() as tmp:
-            e = QuickPracticeEngine(config(), tmp)
+            e = QuickPracticeEngine(funded_config(), tmp)
             e.s["cash"] = 55000.0
             e._track_daily_floor(55000.0)
             self.assertEqual(e.budget(snapshot()["options"][0])[0], 65)
@@ -316,7 +321,7 @@ class RegimeTests(unittest.TestCase):
 class PortfolioGuards(unittest.TestCase):
     def test_house_entry_requires_directional_breadth_and_protects_marked_floor(self):
         with tempfile.TemporaryDirectory() as tmp:
-            c = config()
+            c = funded_config()
             e = QuickPracticeEngine(c, tmp)
             s = snapshot()
             e.s.update(day=NOW.date().isoformat(), cash=56000.0, equity=56000.0)
