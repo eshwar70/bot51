@@ -33,17 +33,17 @@ Create `STOP` in the run folder or press Ctrl+C to request exit. Account stops a
 
 ## Signals, regimes and account risk
 
-The 1-minute votes, tick thrust, morning TWAP breakout and flag pattern use the existing setup thresholds. A primary proposal that fails its signal gates releases the morning and flag checks. Coverage, freshness, VIX and event vetoes apply throughout. The rolling 15–25 minute delta-breadth rescue still uses 56% directional agreement and a minimum of 45 valid names. The tick breakout checks the same contract after confirmation and aborts above a 2% ask increase or 0.06% directional spot extension. Its stop and breakeven trigger are capped at 8% and 5%.
+The 1-minute votes, tick thrust, morning TWAP breakout and flag pattern use the existing setup thresholds. A primary proposal that fails its signal gates releases the morning and flag checks. Coverage, freshness, VIX and event vetoes apply throughout. The rolling 15–25 minute delta-breadth rescue still uses 56% directional agreement and a minimum of 45 valid names. The default entries are `1M_MOMENTUM`, `MORNING_TWAP_BRK` and `G_FLAG_BRK`. To enable `FAST_TICK_BREAKOUT`, set `fast_tick_enabled` to true. It requires VIX ≥14, completed five-minute trend efficiency ≥0.45, and fresh Upstox spot and tick-window samples stamped `source="ws"`. A switch to REST between proposal and confirmation cancels the pending tick entry. Each tick retains its own transport in mixed-feed snapshots. The breakout aborts above a 2% ask increase or 0.06% directional spot extension. Its breakeven trigger is capped at 5%. The 8% stop cap applies outside high-VIX spikes.
 
 | Entry regime | ₹50,000 profile |
 | --- | --- |
-| Ultra-low, 9 ≤ VIX < 10.5 | One ITM scalp, efficiency ≥0.35 with aligned breadth, delta 0.72, stop 6.5%, target 12%. |
+| Ultra-low, 9 ≤ VIX < 10.5 | Entries are blocked by default, including ATR spikes. Explicitly enabling `ultra_low_vix_enabled` restores the ITM scalp profile. |
 | Low, 10.5 ≤ VIX < 14 | One lot, delta 0.65, stop 7.5%, target 14.5%, maximum hold 35 minutes. |
 | Normal, 14 ≤ VIX ≤ 20.5 | Up to two lots, delta 0.60, base target 32%. Aligned trend with efficiency ≥0.45 and EMA separation ≥0.60 ATR expands the target to 68%. Additional peak/lock levels are 35/27%, 45/36%, and 60/49%. |
 | Chop | Efficiency <0.25 and ≥4 minute-close crossings of VWAP or EMA within 20 bars. The primary trend-efficiency gate becomes 0.12. One lot, target 16%, breakeven at 4.8%, 30-minute cooldown after a stop. |
-| Spike | VIX >20.5 or the last three completed intraday 5-minute true ranges average >1.8× the preceding 14. One lot, 14% base stop. The planned rupee loss must fit both ₹2,500 and the otherwise feasible position's stop risk. |
+| Spike | At VIX >20.5, efficiency ≥0.45 and aligned 15–25 minute delta breadth allow two lots and a 68% target. The stop is 14% and the extended peak/lock ladder applies. The order must fit the ₹2,500 planned risk including modeled costs, buffered capital, daily risk and loss-streak limits. A spike from ATR alone, or missing directional confirmation, retains the one-lot cap and previous stop-risk comparison. |
 
-A volatility spike has priority across VIX bands. Ultra-low VIX keeps its ITM and conviction requirements, including on an ATR spike. Within low VIX, chop or spike inherits the low-VIX day and holding limits. Cross counts use the available current-session bars, up to 180 minutes. They use EMA alone when index bars have no volume. The entry profile stays with the position. On the contract's expiry date, from 11:30 IST delta moves to 0.68, holding time is capped at 25 minutes and entries end at 13:30. The ladder tightens again at 13:00.
+The ₹50,000 configurations set the entry floor to 10.5 and the Normal boundary to 14.0. Above the entry floor, a volatility spike has priority across regimes. The ATR trigger compares the most recent three intraday five-minute true ranges with 1.8× the prior 14. Within low VIX, chop or spike inherits the low-VIX day and holding limits. Cross counts use the available current-session bars, up to 180 minutes. They use EMA alone when index bars have no volume. The entry profile stays with the position. On the contract's expiry date, from 11:30 IST delta moves to 0.68, holding time is capped at 25 minutes and entries end at 13:30. The ladder tightens again at 13:00.
 
 The original peak-to-lock ladder and both 8- and 11-minute stall exits are preserved. The ₹50,000 account floor is ₹30,000 plus a ₹2,000 buffer. The day loss cap is ₹4,000 and scales downward on smaller equity. Realized profit of ₹1,500, scaled to day-start equity, activates a floor of 70% of peak marked daily profit. Further entries require aligned breadth, efficiency ≥0.35, one-lot sizing and enough profit above the floor to cover planned loss. The active position trails at 1.8%. Touching the floor halts entries for the day and requests liquidation. `daily_profit_lock` is used only when the trailing floor is disabled.
 
@@ -53,10 +53,10 @@ The original peak-to-lock ladder and both 8- and 11-minute stall exits are prese
 python3 winner_51_bot.py replay --input /path/to/snapshots.jsonl.gz --folder /tmp/fast-replay
 ```
 
-Use a fresh folder for each replay. Strict mode requires reconciliation when a dataset carries an open position into the next session. For a truncated research tape, `--close-at-tape-end` closes at each session's last fresh executable bid and labels that exit `REPLAY_TAPE_END`. Synthetic comparisons must disclose these trades. With both native runs saved, generate the full comparison and five-session archive evidence with the comparison CLI.
+Use a fresh folder for each replay. The engine uses the recording’s IST timestamp. An open position at the 15:15 cutoff exits as `FORCE_EXIT_CLOCK`. When the recording ends earlier, the engine evaluates the last frame normally, then closes residual quantity at its fresh executable bid as `REPLAY_SESSION_END` and clears pending entries. The same rule applies at a date change and at end of file. `--close-at-tape-end` is accepted for compatibility. The comparison reports recording-boundary exits separately.
 
 ```bash
-python3 compare_replay.py --before /tmp/baseline-run --after /tmp/adaptive-run \
+python3 compare_replay.py --before /tmp/baseline-run --phase4 /tmp/dd050ce-run --after /tmp/refined-run \
   --tape /path/to/snapshots.jsonl.gz --out scorecard.json
 ```
 

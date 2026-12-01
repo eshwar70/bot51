@@ -92,7 +92,7 @@ def profile_name(base, vix, m):
         return "ultra_low"
     if m["efficiency"] < r["chop_below_efficiency"] and m["crosses"] >= r["chop_min_crosses"]:
         return "chop"
-    return "low_vix" if vix < base["vix_min"] else "normal"
+    return "low_vix" if vix < r.get("normal_min_vix", base["vix_min"]) else "normal"
 
 
 def strong_trend(r, m):
@@ -102,12 +102,21 @@ def strong_trend(r, m):
 def effective_profile(base, name, m, expiry, now, setup=None, entry_vix=None):
     r = base["adaptive_routing"]
     profile = dict(base)
-    if name in ("low_vix", "ultra_low") or (entry_vix is not None and entry_vix < base["vix_min"]):
+    normal_min = r.get("normal_min_vix", base["vix_min"])
+    if name in ("low_vix", "ultra_low") or (entry_vix is not None and entry_vix < normal_min):
         profile.update({k: v for k, v in base["low_vix_regime"].items() if k != "enabled"})
     if name == "spike" and entry_vix is not None and entry_vix < base["low_vix_regime"]["vix_min"]:
         profile.update(r["ultra_low"])
     if name in ("ultra_low", "spike", "chop"):
         profile.update(r[name])
+    if name == "spike":
+        profile["planned_risk"] = min(base["planned_risk"], profile["planned_risk"])
+    # Nested profile thresholds must never lower the account's entry floor.
+    profile["vix_min"] = base["vix_min"]
+    high_vix = name == "spike" and entry_vix is not None and entry_vix > r["spike_above_vix"]
+    profile["_high_vix_spike"] = high_vix
+    if high_vix:
+        profile["step_trail_levels"] = base["step_trail_levels"] + r["extended_steps"]
     if name == "normal":
         profile["step_trail_levels"] = base["step_trail_levels"] + r["extended_steps"]
         if strong_trend(r, m):
@@ -123,6 +132,8 @@ def effective_profile(base, name, m, expiry, now, setup=None, entry_vix=None):
             profile["step_trail_levels"] = profile["step_trail_levels"] + overlay["step_trail_levels"]
     if setup == "FAST_TICK_BREAKOUT":
         for field in ("stop_fraction", "breakeven_activation_fraction"):
+            if high_vix and field == "stop_fraction":
+                continue
             profile[field] = min(profile[field], r["tick"][field])
     return profile
 
@@ -167,10 +178,19 @@ def check_config(c, validate_flat):
         if (
             not r["ultra_low"]["vix_min"]
             < c["low_vix_regime"]["vix_min"]
-            < c["vix_min"]
+            < r.get("normal_min_vix", c["vix_min"])
             < r["spike_above_vix"]
         ):
             raise Blocked("Invalid VIX regime boundaries")
+        if (
+            "normal_min_vix" in r
+            and not c["low_vix_regime"]["vix_min"] <= c["vix_min"] <= r["normal_min_vix"]
+        ):
+            raise Blocked("Entry floor must lie between the low and normal VIX boundaries")
+        if "spike_unconfirmed_max_lots" in r:
+            positive(r, "spike_unconfirmed_max_lots", True)
+            if r["spike_unconfirmed_max_lots"] > r["spike"]["max_lots"]:
+                raise Blocked("Unconfirmed spike cap exceeds the spike lot limit")
         if r["max_entry_vix"] is not None and finite(r["max_entry_vix"]) <= r["spike_above_vix"]:
             raise Blocked("Invalid upper VIX bound")
         if r["chop"]["trend_efficiency_min"] >= r["chop_below_efficiency"]:

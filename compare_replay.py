@@ -1,4 +1,4 @@
-"""Score two native replay output folders on the same raw tape and re-evaluate archived evidence."""
+"""Score native replay wallets on a shared tape, optionally including the Phase 4 reference."""
 
 import argparse
 import csv
@@ -104,7 +104,12 @@ class Replay:
                 ("setup_regime", setup + " / " + regime),
                 ("entry_vix", str(vix)),
                 ("session", ts[:10]),
-                ("exit_basis", "tape boundary" if t["reason"] == "REPLAY_TAPE_END" else "strategy exit"),
+                (
+                    "exit_basis",
+                    "tape boundary"
+                    if t["reason"] in ("REPLAY_TAPE_END", "REPLAY_SESSION_END")
+                    else "strategy exit",
+                ),
             ]
             q = next(o for o in snap["options"] if o["key"] == t["key"])
             paid = D(q["ask"]) * (1 + self.slip)
@@ -253,13 +258,17 @@ def main():
     ap.add_argument("--archives", type=Path, default=Path(__file__).resolve().parent / "results")
     ap.add_argument("--baseline-revision", default="f95d133")
     ap.add_argument("--after-revision", help="Git revision used to produce the upgraded run")
+    ap.add_argument("--phase4", type=Path, help="Native dd050ce replay folder for a three-way comparison")
     args = ap.parse_args()
     cfg = load_fast_config(Path(__file__).resolve().parent / "config_fast_practice_50k.json")
 
     def classify(s):
         return profile_name(cfg, s["vix"]["value"], regime_metrics(s["bars"], cfg["adaptive_routing"]))
 
-    before, after = Replay(args.before), Replay(args.after)
+    runs = {"before": Replay(args.before)}
+    if args.phase4:
+        runs["phase4"] = Replay(args.phase4)
+    runs["after"] = Replay(args.after)
     n = 0
     days = set()
     digest = hashlib.sha256()
@@ -272,21 +281,22 @@ def main():
             s = json.loads(line)
             days.add(s["timestamp"][:10])
             n += 1
-            before.step(s, classify)
-            after.step(s, classify)
+            for run in runs.values():
+                run.step(s, classify)
     result = dict(
         tape_sha256=digest.hexdigest(),
         snapshots=n,
         sessions=len(days),
         baseline=args.baseline_revision,
         after_revision=args.after_revision,
-        convention="Both portfolios valued at final executable bid of each truncated session. All baseline trades already closed organically. Attribution uses fill-time setup and identical causal five-regime classifier on both sides.",
-        before=before.report(),
-        after=after.report(),
+        convention="Open positions at a recording boundary use that session's last executable bid. Boundary exits are reported separately. All versions use the same causal five-regime classifier at entry.",
+        **{name: run.report() for name, run in runs.items()},
         archives=archives(args.archives, cfg),
     )
+    if args.phase4:
+        result["phase4_revision"] = "dd050ce"
     args.out.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf8")
-    print(json.dumps({k: result[k]["overall"] for k in ("before", "after")}, indent=2))
+    print(json.dumps({k: result[k]["overall"] for k in runs}, indent=2))
 
 
 if __name__ == "__main__":

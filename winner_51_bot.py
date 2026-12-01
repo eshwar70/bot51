@@ -366,39 +366,15 @@ def _run_session(c, folder, api, engine, streams):
     print(f"Audit files saved in: {folder}\n", flush=True)
 
 
-def close_replay_boundary(engine, snap):
-    """Explicit valuation convention for a truncated intraday research tape."""
-    s = engine.s
-    p = s["position"]
-    if not p:
-        return
-    q = next((o for o in snap["options"] if o["key"] == p["key"]), None)
-    now = stamp(snap["timestamp"])
-    if (
-        not q
-        or not -engine.c["quote_clock_skew_seconds"]
-        <= (now - stamp(q["quote_time"])).total_seconds()
-        <= engine.c["quote_max_age_seconds"]
-    ):
-        raise Blocked("No fresh last bid for a censored position")
-    if finite(q["bid"]) <= 0 or finite(q["bid_qty"]) < p["quantity"]:
-        raise Blocked("Insufficient last bid depth for a censored position")
-    engine.close(q["bid"], now, "REPLAY_TAPE_END")
-    s["pending"] = None
-    s["equity"] = s["cash"]
-    s["daily"][s["day"]]["end_equity"] = s["cash"]
-    engine._track_daily_floor(s["cash"])
-    engine.save()
-
-
-def run_replay(c: dict, folder: Path, input_path: str, close_at_end=False):
+def run_replay(c: dict, folder: Path, input_path: str, close_at_end=True):
+    """Square off at every session boundary. Accept the old close_at_end argument for API compatibility."""
     folder.mkdir(parents=True, exist_ok=True)
-    engine = QuickPracticeEngine(c, folder)
+    engine = QuickPracticeEngine(c, folder, replay=True)
     atomic(folder / "effective_config.json", c)
     print_banner(c, folder)
     print(f"Replaying snapshots from: {input_path}...")
     count = 0
-    previous = None
+    previous = previous_time = None
     opener = gzip.open if str(input_path).endswith(".gz") else open
     with opener(input_path, "rt", encoding="utf-8") as f:
         for line in f:
@@ -406,13 +382,15 @@ def run_replay(c: dict, folder: Path, input_path: str, close_at_end=False):
                 continue
             snap = json.loads(line)
             now_dt = stamp(snap["timestamp"])
-            if close_at_end and previous and stamp(previous["timestamp"]).date() != now_dt.date():
-                close_replay_boundary(engine, previous)
-            engine.step(snap, now_dt)
-            previous = snap
+            if previous is not None:
+                if now_dt <= previous_time:
+                    raise Blocked("Snapshot time must increase strictly")
+                boundary = previous_time.date() != now_dt.date()
+                engine.step(previous, session_end=boundary)
+            previous, previous_time = snap, now_dt
             count += 1
-    if close_at_end and previous:
-        close_replay_boundary(engine, previous)
+    if previous is not None:
+        engine.step(previous, session_end=True)
     engine.reports()
     pnl = engine.s["equity"] - c["initial_wallet"]
     print(f"✓ Replayed {count} snapshots.")
@@ -431,6 +409,8 @@ def show_status(c: dict):
             {
                 "bot_name": "Winner of 51 (A19 [g] — Chennai_WideRunner_32 [g])",
                 "default_mode": "practice",
+                "fast_tick_enabled": bool(c.get("fast_tick_enabled")),
+                "ultra_low_vix_enabled": bool(c.get("ultra_low_vix_enabled")),
                 "live_available": bool((c.get("execution") or {}).get("live_enabled")),
                 "profit_floor": c.get("profit_floor"),
                 "initial_wallet": c["initial_wallet"],
@@ -466,7 +446,7 @@ def main():
     p.add_argument(
         "--close-at-tape-end",
         action="store_true",
-        help="Replay only: value open positions at a truncated session’s last executable bid",
+        help="Replay compatibility flag. The last executable snapshot of each session now triggers square-off by default.",
     )
     a = p.parse_args()
 
@@ -494,7 +474,7 @@ def main():
     if a.command == "replay":
         if not a.input:
             raise Blocked("Replay requires --input snapshots.jsonl")
-        run_replay(c, folder, a.input, a.close_at_tape_end)
+        run_replay(c, folder, a.input)
         return
 
     run_live(c, folder, a.mode, a.constituents_csv)

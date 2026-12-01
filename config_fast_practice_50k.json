@@ -44,7 +44,11 @@
   "delta_breadth_agreement": 0.56,
   "delta_breadth_min_seconds": 900.0,
   "delta_breadth_max_seconds": 1500.0,
-  "vix_min": 14.0,
+  "vix_min": 10.5,
+  "ultra_low_vix_enabled": false,
+  "fast_tick_enabled": false,
+  "fast_tick_min_vix": 14.0,
+  "fast_tick_min_efficiency": 0.45,
   "vix_max": 35.0,
   "trend_efficiency_min": 0.25,
   "ema_sep_atr_min": 0.4,
@@ -111,9 +115,11 @@
   "max_tick_chase_fraction": 0.02,
   "max_tick_spot_chase_fraction": 0.0006,
   "adaptive_routing": {
+    "normal_min_vix": 14.0,
     "spike_above_vix": 20.5,
     "max_entry_vix": null,
     "spike_atr_ratio": 1.8,
+    "spike_unconfirmed_max_lots": 1,
     "atr_recent_bars": 3,
     "atr_baseline_bars": 14,
     "cross_ema_period": 21,
@@ -147,7 +153,7 @@
       "trend_efficiency_min": 0.12
     },
     "spike": {
-      "max_lots": 1,
+      "max_lots": 2,
       "stop_fraction": 0.14,
       "planned_risk": 2500.0
     },

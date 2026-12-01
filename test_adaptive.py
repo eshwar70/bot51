@@ -103,8 +103,20 @@ def history():
 
 def signal(snap, cfg):
     return dict(
-        direction=1, setup_type="FAST_TICK_BREAKOUT", features={"spot_live": snap["spot_live"]["ltp"]}
+        direction=1,
+        setup_type="FAST_TICK_BREAKOUT",
+        features={"spot_live": snap["spot_live"]["ltp"]},
+        confirmations={"fast_tick_eligible": True},
     )
+
+
+def websocket_snapshot(*args, **kwargs):
+    s = snapshot(*args, **kwargs)
+    s["source"] = "upstox-fast-1m-v02"
+    s["spot_live"]["source"] = "ws"
+    for tick in s["ticks"]:
+        tick["source"] = "ws"
+    return s
 
 
 class RegimeTests(unittest.TestCase):
@@ -144,8 +156,9 @@ class RegimeTests(unittest.TestCase):
 
     def test_identical_delta_rescue_and_45_name_minimum(self):
         for shape, label in (("momentum", "1M_MOMENTUM"), ("tick", "FAST_TICK_BREAKOUT")):
-            s = snapshot(shape=shape)
+            s = websocket_snapshot(shape=shape) if shape == "tick" else snapshot(shape=shape)
             c = config()
+            c["fast_tick_enabled"] = shape == "tick"
             rescued = evaluate_fast(s, c, history())
             self.assertEqual((rescued["setup_type"], rescued["direction"]), (label, 1))
             without = evaluate_fast(s, {**c, "use_delta_breadth": False}, history())

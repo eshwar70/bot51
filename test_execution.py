@@ -334,10 +334,13 @@ class StreamTests(unittest.TestCase):
             with patch("fast_practice.datetime", ExchangeClock):
                 a = api.snapshot()
                 self.assertEqual(a["quote_transport"], "hybrid")
+                self.assertEqual(a["spot_live"]["source"], "ws")
+                self.assertTrue(all(t["source"] == "ws" for t in a["ticks"]))
                 self.assertEqual(len(a["ticks"]), 501)
                 self.assertNotIn(INDEX, api.get.call_args.args[1]["instrument_key"].split(","))
                 st.online = False
                 b = api.snapshot()
                 self.assertEqual(b["quote_transport"], "rest")
+                self.assertEqual(b["spot_live"]["source"], "rest")
                 self.assertEqual(len(b["breadth"]["quotes"]), 50)
                 self.assertEqual(b["ticks"], a["ticks"])
