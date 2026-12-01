@@ -452,7 +452,7 @@ def run_replay(c: dict, folder: Path, input_path: str, close_at_end=True, *, str
     """Square off at every session boundary. Accept the old close_at_end argument for API compatibility."""
     folder.mkdir(parents=True, exist_ok=True)
     engine = QuickPracticeEngine(c, folder, replay=True, strategy_benchmark=strategy_benchmark)
-    print("Replay sizing:", "6dad60e synthetic strategy benchmark" if strategy_benchmark else "production full-premium ceiling")
+    print("Replay sizing:", "6dad60e synthetic strategy benchmark" if strategy_benchmark else "production capital headroom and stressed stop risk")
     atomic(folder / "effective_config.json", c)
     print_banner(c, folder)
     print(f"Replaying snapshots from: {input_path}...")

@@ -14,9 +14,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, date, timedelta, timezone
+from decimal import Decimal
 
 IST = timezone(timedelta(hours=5, minutes=30))
 INDEX = 'NSE_INDEX|Nifty 50'
+STOP_RISK_DEFAULTS = {'stop_risk_gap_multiplier': 1.5, 'stop_risk_min_fraction': 0.22}
 DEFAULTS = dict(initial_wallet=50000.0, capital_floor=35000.0,
     safety_buffer=2000.0, planned_risk=250.0, daily_loss_limit=1000.0,
     max_trades_day=3, max_loss_streak=3, stop_fraction=.20,
@@ -47,18 +49,55 @@ def finite(value):
         raise Blocked('Non-finite numeric data')
     return v
 
-def premium_headroom(c, cash, day_start, daily_limit, available_cash, charge_gap=0.0):
-    """Maximum rupees at risk, including both sides' fees, for a fully paid option."""
-    equity = min(cash - charge_gap, available_cash)
-    return max(
-        0.0,
-        min(
-            equity - c["capital_floor"] - c["safety_buffer"],
-            equity * min(0.45, c["max_premium_loss_fraction"]),
-            daily_limit,
-            daily_limit + equity - day_start,
-        ),
-    )
+def stressed_stop_fraction(c, stop_fraction):
+    multiplier = c.get("stop_risk_gap_multiplier", STOP_RISK_DEFAULTS["stop_risk_gap_multiplier"])
+    minimum = c.get("stop_risk_min_fraction", STOP_RISK_DEFAULTS["stop_risk_min_fraction"])
+    if type(multiplier) not in (int, float) or type(minimum) not in (int, float):
+        raise Blocked("Stop-risk settings must be numeric")
+    multiplier, minimum = finite(multiplier), finite(minimum)
+    stop = finite(stop_fraction)
+    if (multiplier < STOP_RISK_DEFAULTS["stop_risk_gap_multiplier"]
+            or not STOP_RISK_DEFAULTS["stop_risk_min_fraction"] <= minimum <= 1):
+        raise Blocked("Stop-risk settings require a multiplier of at least 1.5 and a minimum fraction of 0.22 to 1")
+    if not 0 < stop < 1:
+        raise Blocked("Invalid stop fraction for sizing")
+    return max(Decimal(str(multiplier)) * Decimal(str(stop)), Decimal(str(minimum)))
+
+
+def entry_risk_budgets(c, state, equity, *, planned_risk=None, premium_fraction=None):
+    """Rupee ceilings for full outlay and stressed stop loss, each inclusive of fees at entry."""
+    initial = Decimal(str(c["initial_wallet"]))
+    equity = Decimal(str(finite(equity)))
+    start = Decimal(str(state.get("day_start", initial)))
+    capital = equity - Decimal(str(c["capital_floor"])) - Decimal(str(c["safety_buffer"]))
+    if "max_premium_loss_fraction" in c:
+        fraction = min(0.45, c["max_premium_loss_fraction"])
+        if premium_fraction is not None:
+            fraction = min(fraction, finite(premium_fraction))
+        capital = min(capital, equity * Decimal(str(fraction)))
+
+    planned = c["planned_risk"]
+    if planned_risk is not None:
+        planned = min(planned, finite(planned_risk))
+    planned = Decimal(str(planned))
+    daily = Decimal(str(c["daily_loss_limit"]))
+    if c.get("dynamic_risk_scaling"):
+        planned *= min(1, max(0, equity / initial))
+        daily *= min(1, max(0, start / initial))
+    daily_pnl = equity - start
+    stop_budget = min(planned, daily + min(0, daily_pnl))
+    if state.get("daily_floor_active"):
+        stop_budget = min(stop_budget, daily_pnl - Decimal(str(state["daily_floor"])))
+    return max(Decimal(0), capital), max(Decimal(0), stop_budget)
+
+
+def affordable_lots(entry, lot, round_trip_fees, capital, stop_budget, loss_fraction):
+    """Allow equality at a limit. Use decimal prices so a whole lot cannot slip across a boundary."""
+    premium = Decimal(str(entry)) * lot
+    fees = Decimal(str(round_trip_fees))
+    by_outlay = (capital - fees) // premium
+    by_stop = (stop_budget - fees) // (premium * loss_fraction)
+    return max(0, int(min(by_outlay, by_stop)))
 
 
 def atomic(path, data):
@@ -300,7 +339,9 @@ class PaperEngine:
         self.c, self.folder = c, Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
         self.path = self.folder/state_filename
-        digest = hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()
+        # Explicit default stress settings and pre-upgrade wallets have the same configuration.
+        fingerprint = {k: v for k, v in c.items() if k not in STOP_RISK_DEFAULTS or v != STOP_RISK_DEFAULTS[k]}
+        digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
         self.s = json.loads(self.path.read_text()) if self.path.exists() else dict(
             config_hash=digest, initial_wallet=c['initial_wallet'], cash=c['initial_wallet'],
             position=None, day=None, day_start=c['initial_wallet'], trades_today=0,
@@ -308,7 +349,7 @@ class PaperEngine:
             peak_equity=c['initial_wallet'], max_drawdown=0.0, equity=c['initial_wallet'])
         if self.s['config_hash'] != digest and (c.get('execution') or {}).get('auto_slice') is False:
             # 6dad60e used exchange auto-slicing. This is the only allowed config migration.
-            legacy = {**c, 'execution': {**c['execution'], 'auto_slice': True}}
+            legacy = {**fingerprint, 'execution': {**c['execution'], 'auto_slice': True}}
             old_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
             if self.s['config_hash'] == old_hash:
                 self.s['config_hash'] = digest
@@ -330,16 +371,13 @@ class PaperEngine:
     def budget(self, option):
         c,s = self.c,self.s
         entry = finite(option['ask'])*(1+c['slippage_fraction'])
-        # Include adverse exit slippage in planned stop loss.
-        per_unit_risk = entry-entry*(1-c['stop_fraction'])*(1-c['slippage_fraction'])
-        fees = 2*c['fee_per_side']
-        headroom = s['cash']-c['capital_floor']-c['safety_buffer']
-        daily_remaining = min(c['daily_loss_limit'], c['daily_loss_limit'] + s['cash']-s['day_start'])
-        worst_budget = min(headroom,daily_remaining)
-        # Both normal stop risk AND full-premium loss must fit. No naked options.
-        lots = min(math.floor((c['planned_risk']-fees)/(per_unit_risk*option['lot'])),
-                   math.floor((worst_budget-fees)/(entry*option['lot'])))
-        return max(0,lots)*option['lot'], entry
+        lot = int(option['lot'])
+        if entry <= 0 or lot <= 0:
+            return 0, entry
+        capital, stop_budget = entry_risk_budgets(c, s, s["cash"])
+        fees = 2 * c["fee_per_side"]
+        fraction = stressed_stop_fraction(c, c["stop_fraction"])
+        return affordable_lots(entry, lot, fees, capital, stop_budget, fraction) * lot, entry
 
     def close(self, price, now, reason):
         s,c = self.s,self.c

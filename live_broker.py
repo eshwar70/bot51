@@ -24,10 +24,12 @@ from core import (
     INDEX,
     IST,
     Blocked,
+    affordable_lots,
     durable,
     emit,
     finite,
-    premium_headroom,
+    entry_risk_budgets,
+    stressed_stop_fraction,
     stamp,
     sync_directory,
 )
@@ -740,28 +742,30 @@ class LiveUpstoxBroker:
         wallet = self.folder / "live_state.json"
         state = json.loads(wallet.read_text()) if wallet.exists() else {}
         cash = state.get("cash", c["initial_wallet"])
-        start = state.get("day_start", cash)
-        limit = c["daily_loss_limit"]
-        if c.get("dynamic_risk_scaling"):
-            limit *= min(1.0, start / c["initial_wallet"])
+        if self.available_cash is None:
+            raise RejectedOrder("Broker cash is unavailable for buy sizing")
+        equity = min(cash - self.charge_gap, self.available_cash)
+        capital, stop_budget = entry_risk_budgets(
+            c, state, equity, planned_risk=context.get("planned_risk"),
+            premium_fraction=context.get("premium_fraction"),
+        )
         ceiling = finite(context["buy_ceiling"])
-        cfg = {
-            **c,
-            "max_premium_loss_fraction": min(
-                c["max_premium_loss_fraction"],
-                context.get("premium_fraction", c["max_premium_loss_fraction"]),
-            ),
-        }
-        headroom = premium_headroom(cfg, cash, start, limit, self.available_cash, self.charge_gap)
+        if ceiling <= 0:
+            raise RejectedOrder("Invalid buy ceiling")
+        loss_fraction = stressed_stop_fraction(c, context["stop_fraction"])
         estimates = {}
         for size in set(sizes):
             estimates[size] = {
                 side: self.charge_estimate(option["key"], side, size, ceiling) for side in ("BUY", "SELL")
             }
-        required = sum(size * ceiling + sum(estimates[size].values()) for size in sizes)
-        if required > headroom:
+        fees = sum(Decimal(str(fee)) for size in sizes for fee in estimates[size].values())
+        quantity = sum(sizes)
+        lot = int(option["lot"])
+        if quantity > lot * affordable_lots(ceiling, lot, fees, capital, stop_budget, loss_fraction):
+            premium = Decimal(str(ceiling)) * quantity
             raise RejectedOrder(
-                f"Full premium and broker charges {required:.2f} exceed risk headroom {headroom:.2f}"
+                f"Buy outlay {premium + fees:.2f} against capital headroom {capital:.2f}, "
+                f"stressed loss {premium * loss_fraction + fees:.2f} against stop-risk headroom {stop_budget:.2f}"
             )
         return estimates
 

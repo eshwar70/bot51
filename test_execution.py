@@ -124,7 +124,7 @@ class ExecutionTests(unittest.TestCase):
         env = patch.dict(os.environ, XDG_STATE_HOME=self.tmp.name)
         env.start()
         self.addCleanup(env.stop)
-        self.c = {**config(), "daily_loss_limit": 16000.}
+        self.c = config()
         self.api = ExchangeDouble()
         self.b = LiveUpstoxBroker(self.c, self.tmp.name, transport=self.api)
         self.clock = patch("live_broker.datetime", ExchangeClock)
@@ -147,20 +147,21 @@ class ExecutionTests(unittest.TestCase):
         )
 
     def test_live_path_only_books_confirmed_partial_fills(self):
+        self.api.bid, self.api.ask = 79.6, 80.0
         e = QuickPracticeEngine(self.c, self.tmp.name, self.b)
         e.s["day"] = NOW.date().isoformat()
         self.api.partial_next = 65
         with patch("fast_practice.evaluate_fast", signal):
             with self.assertRaisesRegex(Blocked, "requires an Upstox"):
                 e.step(snapshot(), NOW)
-            e.step({**snapshot(), "source": "upstox-fast-1m-v02"}, NOW)
+            e.step({**snapshot(premium=80.0), "source": "upstox-fast-1m-v02"}, NOW)
             t = NOW + timedelta(seconds=2.5)
-            e.step({**snapshot(t), "source": "upstox-fast-1m-v02"}, t)
+            e.step({**snapshot(t, premium=80.0), "source": "upstox-fast-1m-v02"}, t)
         p = e.s["position"]
-        self.assertEqual((p["quantity"], p["entry"], e.s["cash"]), (65, 100.0, 43460.0))
+        self.assertEqual((p["quantity"], p["entry"], e.s["cash"]), (65, 80.0, 44760.0))
         self.assertTrue((Path(self.tmp.name) / "live_state.json").exists())
         self.assertEqual(e.summary()["mode"], "LIVE")
-        self.api.bid, self.api.ask = 110.0, 110.4
+        self.api.bid, self.api.ask = 90.0, 90.4
         e.close(1.0, t, "TARGET")
         self.assertEqual(e.s["trades"][0]["net_pnl"], 570.0)
         self.assertEqual(e.s["cash"], 50570.0)
@@ -169,6 +170,9 @@ class ExecutionTests(unittest.TestCase):
             QuickPracticeEngine(self.c, self.tmp.name)
 
     def test_lost_ack_restart_and_exactly_once_wallet(self):
+        self.api.bid, self.api.ask = 79.6, 80.0
+        self.option.update(bid=79.6, ask=80.0)
+        self.ctx["buy_ceiling"] = 80.16
         e = QuickPracticeEngine(self.c, self.tmp.name, self.b)
         e.s["day"] = NOW.date().isoformat()
         self.api.lost_ack = True
@@ -184,7 +188,7 @@ class ExecutionTests(unittest.TestCase):
         restarted.sync_live(force=True)
         self.assertEqual(
             (restarted.s["trades_today"], restarted.s["position"]["quantity"], restarted.s["cash"]),
-            (1, 130, 36960.0),
+            (1, 130, 39560.0),
         )
         self.assertEqual(sum(x[0] == "POST" and x[1].endswith("/place") for x in self.api.requests), 1)
         self.api.partial_next = 65
@@ -196,7 +200,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertAlmostEqual(restarted.s["cash"] - 50000, restarted.s["trades"][0]["net_pnl"])
 
     def test_freeze_limit_auto_slice_tick_rounding_and_position_exit(self):
-        self.c.update(initial_wallet=1_000_000., daily_loss_limit=300_000.)
+        self.c.update(initial_wallet=1_000_000., daily_loss_limit=300_000., planned_risk=50_000.)
         self.api.freeze = 650
         self.option["freeze_quantity"] = 650
         self.assertEqual(self.b.slice_sizes(self.option, 1950), [650, 650, 650])

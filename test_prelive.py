@@ -333,9 +333,12 @@ class BrokerScenarios(unittest.TestCase):
             self.b.start()
         self.assertFalse(e.path.exists())
 
-    def test_full_premium_funds_and_settled_charge_headroom(self):
-        self.assertEqual(self.e.budget({**self.o, "ask": 100.0})[0], 0)
-        self.assertEqual(self.e.budget({**self.o, "ask": 50.0})[0], 65)
+    def test_capital_and_daily_stop_budgets_include_funds_and_settled_charges(self):
+        self.assertEqual(self.e.budget({**self.o, "ask": 100.0})[0], 65)
+        self.assertEqual(self.e.budget({**self.o, "ask": 50.0})[0], 130)
+        self.api.bid, self.api.ask = 79.9, 80.0
+        self.o.update(bid=79.9, ask=80.0)
+        self.ctx["buy_ceiling"] = 80.16
         self.api.funds = 33000.0
         self.b.refresh_funds()
         self.assertEqual(self.e.budget(self.o)[0], 0)
@@ -350,10 +353,47 @@ class BrokerScenarios(unittest.TestCase):
         with patch.object(self.api, "request", side_effect=charged):
             self.e.sync_live(force=True)
             self.assertEqual(self.e.budget(self.o)[0], 65)
-            with self.assertRaisesRegex(Blocked, "headroom"):
+            with self.assertRaisesRegex(Blocked, "stop-risk headroom"):
                 self.buy(130)
         self.assertEqual(self.e.s["broker_risk"]["unreserved_charges"], 2200.0)
         self.assertFalse(self.posts("BUY"))
+
+    def test_pre_dispatch_uses_broker_quoted_round_trip_fees_for_each_child(self):
+        self.api.bid, self.api.ask = 79.90, 80.
+        self.o.update(bid=self.api.bid, ask=self.api.ask, freeze_quantity=65)
+        self.ctx["buy_ceiling"] = 80.16
+        self.assertEqual(self.e.budget({**self.o, "ask": 83.50})[0], 65)
+        self.assertEqual(self.e.budget(self.o)[0], 130)
+        original = self.api.request
+
+        def fees(method, path, params=None, body=None):
+            if path.endswith("/charges/brokerage"):
+                self.assertEqual(params["quantity"], 65)
+                return {"charges": {"total": 65.0}}
+            return original(method, path, params, body)
+
+        with patch.object(self.api, "request", side_effect=fees):
+            with self.assertRaisesRegex(Blocked, "stressed loss 2552.58"):
+                self.buy(130)
+            self.assertFalse(self.posts("BUY"))
+            self.assertFalse(self.b.path.exists())
+            self.assertTrue(self.buy(65))
+        self.assertEqual([order["quantity"] for order in self.posts("BUY")], [65])
+
+    def test_live_reservation_honors_exact_stop_and_buffered_capital_boundaries(self):
+        self.ctx.update(buy_ceiling=100.20, stop_fraction=.20, planned_risk=2033.90)
+        self.assertIn(65, self.b.reserve_buy(self.o, [65], self.ctx))
+        self.ctx["planned_risk"] = 2033.89
+        with self.assertRaisesRegex(Blocked, "stop-risk headroom 2033.89"):
+            self.b.reserve_buy(self.o, [65], self.ctx)
+        self.ctx.update(buy_ceiling=80.16, stop_fraction=.10, planned_risk=2500)
+        self.e.s.update(cash=37290.39, day_start=37290.39)
+        self.e.save()
+        with self.assertRaisesRegex(Blocked, "outlay 5290.40 against capital headroom 5290.39"):
+            self.b.reserve_buy(self.o, [65], self.ctx)
+        self.e.s.update(cash=37290.40, day_start=37290.40)
+        self.e.save()
+        self.assertIn(65, self.b.reserve_buy(self.o, [65], self.ctx))
 
     def test_inhibit_immediately_before_buy_post(self):
         original = self.api.request

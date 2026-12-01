@@ -17,11 +17,14 @@ from core import (
     INDEX,
     IST,
     PaperEngine,
+    STOP_RISK_DEFAULTS,
+    affordable_lots,
     atomic,
     ema,
     finite,
     option_ok,
-    premium_headroom,
+    entry_risk_budgets,
+    stressed_stop_fraction,
     stamp,
 )
 from adaptive import PROFILE_KEYS, check_override, check_config, effective_profile, profile_name, regime_metrics, strong_trend
@@ -34,6 +37,7 @@ FAST_TICK_MIN_EFFICIENCY = 0.45
 
 FAST_DEFAULTS = {
     **BASE_DEFAULTS,
+    **STOP_RISK_DEFAULTS,
     "engine_version": "0.2-fast",
     "timeframe": "1m+2.5s",
     "poll_seconds": 2.5,
@@ -117,6 +121,7 @@ FAST_DEFAULTS = {
 
 
 def _validate_fast_flat(c: dict) -> dict:
+    stressed_stop_fraction(c, c["stop_fraction"])
     if not 0 < finite(c["max_premium_loss_fraction"]) <= 0.45:
         raise Blocked("Account premium ceiling exceeds 45%")
     execution = c.get("execution") or {}
@@ -1113,13 +1118,17 @@ class QuickPracticeEngine(PaperEngine):
     def effective_risk_limits(self) -> tuple[float, float, float]:
         """Scale risk caps proportionally to wallet equity when dynamic_risk_scaling is enabled."""
         c, s = self.c, self.s
+        planned = c["planned_risk"] if self.strategy_benchmark else min(c["planned_risk"], self._base_c["planned_risk"])
         if not c.get("dynamic_risk_scaling", True):
-            return float(c["planned_risk"]), float(c["daily_loss_limit"]), float(c["daily_profit_lock"])
+            return float(planned), float(c["daily_loss_limit"]), float(c["daily_profit_lock"])
         init_w = max(1.0, float(c["initial_wallet"]))
-        cash_scale = max(0.0, float(s["cash"])) / init_w
+        cash = s["cash"] if self.strategy_benchmark else self.risk_cash()
+        cash_scale = max(0.0, cash) / init_w
+        if not self.strategy_benchmark:
+            cash_scale = min(1.0, cash_scale)
         day_scale = max(0.0, float(s["day_start"])) / init_w
         return (
-            float(c["planned_risk"]) * cash_scale,
+            float(planned) * cash_scale,
             float(c["daily_loss_limit"]) * min(1.0, day_scale),
             float(c["daily_profit_lock"]) * day_scale,
         )
@@ -1165,33 +1174,31 @@ class QuickPracticeEngine(PaperEngine):
         if entry <= 0 or lot <= 0:
             return 0, entry
         stop_fill_est = max(0.05, entry * (1.0 - c["stop_fraction"]) * (1.0 - c["slippage_fraction"]))
-        per_unit_risk = max(0.05, entry - stop_fill_est)
+        original_stop_risk = max(0.05, entry - stop_fill_est)
         fees = 2.0 * c["fee_per_side"]
-        eff_planned_risk, eff_daily_loss_limit, _ = self.effective_risk_limits()
-
-        headroom = s["cash"] - c["capital_floor"] - c["safety_buffer"]
-        wallet_cap = s["cash"] * c["max_premium_loss_fraction"]
-        max_deployable = min(headroom, wallet_cap, s["cash"])
-        daily_loss_remaining = min(
-            eff_daily_loss_limit,
-            eff_daily_loss_limit + s["cash"] - s["day_start"],
-        )
-        if not self.strategy_benchmark:
-            available = self.broker.available_cash if self.live else s["cash"]
-            if available is None:
-                return 0, entry
-            gap = self.broker.charge_gap if self.live else 0.
-            max_deployable = min(max_deployable, premium_headroom(
-                c, s["cash"], s["day_start"], eff_daily_loss_limit, available, gap))
-        risk_budget = min(eff_planned_risk, daily_loss_remaining)
         spike = c.get("_regime") == "spike"
-        if spike:
-            risk_budget = min(risk_budget, c["planned_risk"])
-
-        if s.get("daily_floor_active"):
-            risk_budget = min(risk_budget, s["cash"] - s["day_start"] - s["daily_floor"])
-        lots_by_cash = math.floor((max_deployable - fees) / (entry * lot)) if max_deployable > fees else 0
-        lots_by_risk = math.floor((risk_budget - fees) / (per_unit_risk * lot)) if risk_budget > fees else 0
+        if self.strategy_benchmark:
+            # Frozen 6dad60e replay uses the original slipped stop and wallet scaling.
+            planned, daily, _ = self.effective_risk_limits()
+            cash = s["cash"]
+            max_deployable = min(cash - c["capital_floor"] - c["safety_buffer"],
+                                 cash * c["max_premium_loss_fraction"], cash)
+            risk_budget = min(planned, daily, daily + cash - s["day_start"])
+            if spike:
+                risk_budget = min(risk_budget, c["planned_risk"])
+            if s.get("daily_floor_active"):
+                risk_budget = min(risk_budget, cash - s["day_start"] - s["daily_floor"])
+            lots = min(math.floor((max_deployable - fees) / (entry * lot)),
+                       math.floor((risk_budget - fees) / (original_stop_risk * lot)))
+        else:
+            if self.live and self.broker.available_cash is None:
+                return 0, entry
+            max_deployable, risk_budget = entry_risk_budgets(
+                self._base_c, s, self.risk_cash(), planned_risk=c["planned_risk"],
+                premium_fraction=c["max_premium_loss_fraction"],
+            )
+            fraction = stressed_stop_fraction(c, c["stop_fraction"])
+            lots = affordable_lots(entry, lot, fees, max_deployable, risk_budget, fraction)
         cap_lots = int(c["max_lots"])
         if s.get("daily_floor_active"):
             cap_lots = min(cap_lots, c["profit_floor"]["max_lots"])
@@ -1212,25 +1219,23 @@ class QuickPracticeEngine(PaperEngine):
                 if s["loss_streak"] and base["loss_streak_single_lot"]
                 else base["max_lots"]
             )
-            base_lots = max(
-                0, min(base_cap, lots_by_cash, math.floor((risk_budget - fees) / (base_unit * lot)))
+            # Preserve the original comparison of the widened spike stop with its reference stop.
+            lots_by_cash = math.floor((float(max_deployable) - fees) / (entry * lot))
+            base_lots_by_risk = math.floor((float(risk_budget) - fees) / (base_unit * lot))
+            base_lots = max(0, min(base_cap, lots_by_cash, base_lots_by_risk))
+            lots = min(
+                lots,
+                math.floor((base_unit * base_lots + 1e-9) / original_stop_risk),
             )
-            lots_by_risk = min(
-                lots_by_risk,
-                math.floor((base_unit * base_lots + 1e-9) / per_unit_risk),
-            )
-        lots = max(0, min(cap_lots, lots_by_cash, lots_by_risk))
+        lots = max(0, min(cap_lots, lots))
         if self.live:
             try:
                 child = self.broker.freeze_cap(option) // lot
             except Blocked:
                 return 0, entry
-            while lots:
+            while lots > child:
                 child_fees = fees * math.ceil(lots / child)
-                if (
-                    lots * lot * entry + child_fees <= max_deployable
-                    and lots * lot * per_unit_risk + child_fees <= risk_budget
-                ):
+                if lots <= affordable_lots(entry, lot, child_fees, max_deployable, risk_budget, fraction):
                     break
                 lots -= 1
         return lots * lot, entry
@@ -1302,6 +1307,7 @@ class QuickPracticeEngine(PaperEngine):
             target_fraction=c["target_fraction"],
             buy_ceiling=price, mark_bid=option["bid"],
             premium_fraction=c["max_premium_loss_fraction"],
+            planned_risk=c["planned_risk"],
             max_hold_minutes=c["max_hold_minutes"],
             signal_created=pending["created"],
             entry_end_clock=c["entry_end_clock"],
@@ -1963,7 +1969,7 @@ class QuickPracticeEngine(PaperEngine):
                           broker_exposure=self.broker.exposure,
                           fees="Verified fill charges where reported, otherwise broker quote reserve; account F&O charges reconciled separately")
         if self.replay:
-            result["risk_policy"] = "historical_strategy_benchmark" if self.strategy_benchmark else "production_full_premium"
+            result["risk_policy"] = "historical_strategy_benchmark" if self.strategy_benchmark else "production_stressed_stop"
         return result
 
     def reports(self):
